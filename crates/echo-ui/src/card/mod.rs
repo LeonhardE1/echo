@@ -14,7 +14,6 @@ use std::rc::Rc;
 use std::time::{Duration, Instant};
 
 use echo_core::config::Config;
-use echo_core::daytime::SystemTz;
 use echo_core::ipc::uri::EchoUri;
 use slint::ComponentHandle;
 use windows_sys::Win32::Foundation::{CloseHandle, ERROR_ALREADY_EXISTS, GetLastError};
@@ -76,7 +75,7 @@ fn run(args: &content::CardArgs) -> Result<(), slint::PlatformError> {
     let db = echo_core::paths::db_path()
         .ok()
         .and_then(|p| echo_core::Db::open_readonly(&p).ok());
-    let c = content::build(args, db.as_ref(), &cfg, now_unix(), &SystemTz);
+    let c = content::build(args, db.as_ref(), &cfg, now_unix(), &cfg.record.time_zone());
     drop(db);
 
     slint::BackendSelector::new()

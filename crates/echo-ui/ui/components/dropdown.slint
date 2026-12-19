@@ -2,6 +2,7 @@
 
 import { Theme } from "../theme.slint";
 import { Label, Icon, FocusRing, KeyboardFocus } from "basics.slint";
+import { ScrollView } from "scrollview.slint";
 import { Icons } from "icons.slint";
 
 /// ```slint
@@ -18,6 +19,7 @@ export component Dropdown {
     in property <bool> enabled: true;
     callback selected(index: int);
 
+    property <int> visible-rows: min(9, root.items.length);
     property <length> row-height: Theme.control-height;
     property <length> menu-pad: Theme.space-4;
     /// 给菜单阴影留出的透明边距
@@ -97,7 +99,7 @@ export component Dropdown {
         x: -root.shadow-room;
         y: root.height + Theme.space-4 - root.shadow-room;
         width: root.width + 2 * root.shadow-room;
-        height: root.items.length * root.row-height + 2 * root.menu-pad + 2 * root.shadow-room;
+        height: root.visible-rows * root.row-height + 2 * root.menu-pad + 2 * root.shadow-room;
         close-policy: close-on-click-outside;
 
 
@@ -125,8 +127,19 @@ export component Dropdown {
                 drop-shadow-color: Theme.shadow-pop-2.color;
             }
 
-            VerticalLayout {
-                padding: root.menu-pad;
+            ScrollView {
+                x: root.menu-pad;
+                y: root.menu-pad;
+                width: parent.width - 2 * root.menu-pad;
+                height: root.visible-rows * root.row-height;
+                inset-x: 0px;
+                inset-top: 0px;
+                inset-bottom: 0px;
+                spacing: 0px;
+                init => {
+                    self.scroll-y = -max(0, min(root.items.length - root.visible-rows,
+                        root.current-index - floor(root.visible-rows / 2))) * root.row-height;
+                }
 
                 for item[i] in root.items: Rectangle {
                     height: root.row-height;

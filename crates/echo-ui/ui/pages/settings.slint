@@ -8,8 +8,8 @@ import { DeveloperPanel } from "developer.slint";
 import { BirthdayPicker } from "../components/celebrate-birthday.slint";
 
 
-/// 排除列表里的一项。
-export struct ExcludedApp {
+/// 当前统计名单里的一项。
+export struct ListedApp {
     exe: string,
     label: string,
 }
@@ -36,9 +36,15 @@ export global SettingsData {
     in property <string> idle-text;
     callback set-day-start(index: int);
     callback set-idle(index: int);
-    in property <[ExcludedApp]> excluded;
-    callback add-excluded(exe: string);
-    callback remove-excluded(exe: string);
+    in property <bool> record-failed;
+    in property <[string]> zone-options;
+    in-out property <int> zone-index;
+    callback set-zone(index: int);
+    in-out property <bool> allowlist;
+    callback set-allowlist(enabled: bool);
+    in property <[ListedApp]> listed;
+    callback add-listed(exe: string);
+    callback remove-listed(exe: string);
 
     // ---- 隐私与数据
     in property <bool> daemon-running;
@@ -217,6 +223,22 @@ export component SettingsPage {
                         title: "记录规则";
                         spacing: 0;
 
+                        if SettingsData.record-failed: Label {
+                            text: "保存失败，已恢复之前的记录规则。请检查数据目录的写入权限。";
+                            color: Theme.danger;
+                            wrap: word-wrap;
+                        }
+                        SettingRow {
+                            title: "统计与提醒时区";
+                            description: "固定后，统计和提醒始终使用所选时区";
+                            Dropdown {
+                                width: 176px;
+                                items: SettingsData.zone-options;
+                                current-index <=> SettingsData.zone-index;
+                                selected(i) => { SettingsData.set-zone(i); }
+                            }
+                        }
+                        Divider { }
                         SettingRow {
                             title: "一天的起点";
                             description: "在这个时间之前的使用记在前一天";
@@ -242,17 +264,29 @@ export component SettingsPage {
                         }
                         Divider { }
                         SettingRow {
-                            title: "排除应用";
-                            description: SettingsData.excluded.length == 0
-                                ? "添加后，Echo 会忽略这些应用的使用和输入记录"
-                                : "已排除 " + SettingsData.excluded.length + " 个应用，不统计使用时间和输入";
-                            AppPicker {
-                                picked(exe) => { SettingsData.add-excluded(exe); }
+                            title: "应用统计白名单";
+                            description: "开启后只统计白名单中的应用，关闭后使用排除名单";
+                            Switch {
+                                accessible-name: "应用统计白名单";
+                                checked <=> SettingsData.allowlist;
+                                toggled(on) => { SettingsData.set-allowlist(on); }
                             }
                         }
-                        if SettingsData.excluded.length > 0: VerticalLayout {
+                        Divider { }
+                        SettingRow {
+                            title: SettingsData.allowlist ? "白名单" : "排除名单";
+                            description: SettingsData.allowlist
+                                ? (SettingsData.listed.length == 0
+                                    ? "白名单为空，暂不统计任何应用的使用时间和输入"
+                                    : "只统计以下 " + SettingsData.listed.length + " 个应用的使用时间和输入")
+                                : "忽略名单中应用的使用时间和输入";
+                            AppPicker {
+                                picked(exe) => { SettingsData.add-listed(exe); }
+                            }
+                        }
+                        if SettingsData.listed.length > 0: VerticalLayout {
                             padding-bottom: Theme.space-4;
-                            for app in SettingsData.excluded: Rectangle {
+                            for app in SettingsData.listed: Rectangle {
                                 height: 40px;
                                 border-radius: Theme.radius-sm;
                                 background: row-ta.has-hover ? Theme.surface-2 : Theme.transparent;
@@ -276,7 +310,7 @@ export component SettingsPage {
                                     Button {
                                         kind: ButtonKind.text;
                                         text: "移除";
-                                        clicked => { SettingsData.remove-excluded(app.exe); }
+                                        clicked => { SettingsData.remove-listed(app.exe); }
                                     }
                                 }
                             }

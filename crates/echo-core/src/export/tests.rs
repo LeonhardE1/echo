@@ -127,7 +127,7 @@ fn exclude_by_exe_and_sync_with_config() {
     let b = mk_app(&db, "B.EXE");
     assert_eq!(set_excluded_by_exe(db.conn(), "A.exe", true).unwrap(), 1);
     assert!(db.app(a).unwrap().unwrap().excluded);
-    let record = crate::config::Record {
+    let mut record = crate::config::Record {
         excluded_apps: vec!["b.exe".into()],
         ..Default::default()
     };
@@ -135,4 +135,18 @@ fn exclude_by_exe_and_sync_with_config() {
     assert!(!db.app(a).unwrap().unwrap().excluded);
     assert!(db.app(b).unwrap().unwrap().excluded);
     assert_eq!(sync_excluded(db.conn(), &record).unwrap(), 0);
+
+    record.allowlist_enabled = true;
+    let range = TimeRange::new(0, 2_000_000_000);
+    assert_eq!(sync_excluded(db.conn(), &record).unwrap(), 1);
+    assert_eq!(crate::stats::screen_secs(db.conn(), range).unwrap(), 0);
+    assert!(record.is_excluded("new.exe"));
+    record.app_list_mut().push(" b.Exe ".into());
+    assert_eq!(sync_excluded(db.conn(), &record).unwrap(), 1);
+    assert!(!db.app(b).unwrap().unwrap().excluded);
+    assert!(db.app(a).unwrap().unwrap().excluded);
+    record.allowlist_enabled = false;
+    assert_eq!(sync_excluded(db.conn(), &record).unwrap(), 2);
+    assert!(db.app(b).unwrap().unwrap().excluded);
+    assert_eq!(crate::stats::screen_secs(db.conn(), range).unwrap(), 3600);
 }

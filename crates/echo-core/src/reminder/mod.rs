@@ -256,11 +256,10 @@ impl ReminderState {
         let day = daytime::day_key(daytime::logical_day(t.now, cfg.day_start(), tz));
         self.limits_fired.retain(|f| f.day == day);
         let mut out = Vec::new();
-        for limit in cfg
-            .reminders
-            .app_limits
-            .iter()
-            .filter(|l| l.enabled && l.minutes_per_day > 0)
+        for limit in
+            cfg.reminders.app_limits.iter().filter(|l| {
+                l.enabled && l.minutes_per_day > 0 && !cfg.record.is_excluded(&l.exe_name)
+            })
         {
             let used: i64 = t
                 .app_usage_today
@@ -319,7 +318,21 @@ impl ReminderState {
             || dnd.in_quiet_hours(minute)
             || !t.active;
         let max_defer = i64::from(dnd.max_defer_minutes) * 60;
-        self.pending.retain(|p| t.now - p.due_at <= max_defer);
+        // 切换时区或名单后，免打扰期间积压的提醒可能已经不适用。
+        self.pending.retain(|p| {
+            if t.now - p.due_at > max_defer {
+                return false;
+            }
+            match &p.kind {
+                ReminderKind::LateNight { .. } => in_late_window(
+                    i64::from(minute) * 60,
+                    i64::from(cfg.reminders.late_night.after.minutes_of_day()) * 60,
+                    cfg.day_start().secs(),
+                ),
+                ReminderKind::AppLimit { exe_name, .. } => !cfg.record.is_excluded(exe_name),
+                _ => true,
+            }
+        });
         let mut out = Vec::new();
         if blocked {
             for kind in due {

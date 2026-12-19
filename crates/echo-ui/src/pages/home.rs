@@ -15,7 +15,6 @@ use std::sync::mpsc;
 use std::time::Duration;
 
 use echo_core::convert::lines::TimeOfDay;
-use echo_core::daytime::SystemTz;
 use slint::{ComponentHandle, Image, ModelRc, Rgba8Pixel, SharedPixelBuffer, VecModel};
 use windows_sys::Win32::UI::WindowsAndMessaging::{IsIconic, IsWindowVisible};
 
@@ -76,7 +75,7 @@ pub fn setup(ui: &AppWindow, ctx: &Rc<AppCtx>) {
             .collect(),
     );
     // 问候语只依赖钟点，先填上，查询回来之前标题就不是空的
-    let tod = TimeOfDay::at(now_unix(), &SystemTz);
+    let tod = TimeOfDay::at(now_unix(), &ctx.config().record.time_zone());
     data.set_greeting(tod.greeting().into());
     data.set_bobo_pose(pose(tod));
     // 节日彩蛋：节日插画 + 节日文案替换今日一句
@@ -100,7 +99,7 @@ pub fn setup(ui: &AppWindow, ctx: &Rc<AppCtx>) {
             if page == Page::Home
                 && let Some(state) = weak.upgrade()
             {
-                state.refresh();
+                state.refresh(true);
             }
         });
     }
@@ -112,7 +111,7 @@ pub fn setup(ui: &AppWindow, ctx: &Rc<AppCtx>) {
             if let Some(state) = weak.upgrade()
                 && state.should_auto_refresh()
             {
-                state.refresh();
+                state.refresh(false);
             }
         });
 }
@@ -154,12 +153,14 @@ impl HomeState {
         ui.global::<Router>().get_current() == Page::Home && window_visible()
     }
 
-    fn refresh(&self) {
-        if self.busy.get() {
+    fn refresh(&self, refresh_report: bool) {
+        if self.busy.get() && !refresh_report {
             return;
         }
         let job = data::Job {
+            refresh_report,
             day_start: self.ctx.config().day_start(),
+            tz: self.ctx.config().record.time_zone(),
             pipe_name: self.ctx.pipe.name().to_string(),
         };
         let mut tx = self.tx.borrow_mut();
@@ -182,7 +183,7 @@ impl HomeState {
                 let weak = Rc::downgrade(self);
                 slint::Timer::single_shot(DAEMON_START_WAIT, move || {
                     if let Some(state) = weak.upgrade() {
-                        state.refresh();
+                        state.refresh(false);
                     }
                 });
             }

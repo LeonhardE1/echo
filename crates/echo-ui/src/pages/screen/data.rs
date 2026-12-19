@@ -5,7 +5,7 @@
 
 use std::collections::{HashMap, HashSet};
 
-use echo_core::daytime::{self, DayStart, SystemTz};
+use echo_core::daytime::{self, ConfiguredTz, DayStart};
 use echo_core::ipc::LiveDelta;
 use echo_core::model::{AppId, FocusSpan, TimeRange};
 use echo_core::{Db, stats};
@@ -20,6 +20,7 @@ pub struct Job {
     pub period: Period,
     pub detail: Option<AppId>,
     pub day_start: DayStart,
+    pub tz: ConfiguredTz,
     pub pipe_name: String,
 }
 
@@ -81,7 +82,7 @@ impl Worker {
     }
 
     pub fn run(&mut self, job: &Job) -> Output {
-        let tz = SystemTz;
+        let tz = job.tz;
         let start = job.day_start;
         let p = job.period;
         let now = now_unix();

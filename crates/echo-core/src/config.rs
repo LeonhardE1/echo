@@ -12,7 +12,7 @@ use std::path::Path;
 
 use serde::{Deserialize, Deserializer, Serialize, Serializer};
 
-use crate::daytime::DayStart;
+use crate::daytime::{ConfiguredTz, DayStart, FixedOffset, SystemTz};
 
 #[derive(Debug, Clone, PartialEq, Eq, Default, Serialize, Deserialize)]
 #[serde(default)]
@@ -160,10 +160,15 @@ pub struct Record {
     /// 一天的起点（本地时间），默认 4:00
     pub day_start_hour: u8,
     pub day_start_minute: u8,
+    /// 固定 UTC 偏移（分钟，东为正），省略时跟随系统。
+    pub utc_offset_minutes: Option<i32>,
     /// 多少分钟无输入算离开
     pub idle_minutes: u32,
     /// 不记录的应用（exe 名，大小写不敏感，例如 `KeePass.exe`）
     pub excluded_apps: Vec<String>,
+    /// 两份名单独立保存。白名单为空时不记录任何应用。
+    pub allowlist_enabled: bool,
+    pub allowed_apps: Vec<String>,
 }
 
 impl Default for Record {
@@ -172,7 +177,10 @@ impl Default for Record {
             day_start_hour: 4,
             day_start_minute: 0,
             idle_minutes: 5,
+            utc_offset_minutes: None,
             excluded_apps: Vec::new(),
+            allowlist_enabled: false,
+            allowed_apps: Vec::new(),
         }
     }
 }
@@ -187,8 +195,43 @@ impl Record {
         self.idle_minutes.max(1) * 60
     }
 
+    pub fn time_zone(&self) -> ConfiguredTz {
+        let fixed = self
+            .utc_offset_minutes
+            .filter(|m| (-720..=840).contains(m))
+            .map(|m| FixedOffset(m * 60));
+        ConfiguredTz {
+            system: SystemTz,
+            fixed,
+        }
+    }
+
+    pub fn app_list(&self) -> &[String] {
+        if self.allowlist_enabled {
+            &self.allowed_apps
+        } else {
+            &self.excluded_apps
+        }
+    }
+
+    pub fn app_list_mut(&mut self) -> &mut Vec<String> {
+        if self.allowlist_enabled {
+            &mut self.allowed_apps
+        } else {
+            &mut self.excluded_apps
+        }
+    }
+
+    pub fn same_app_filter(&self, other: &Self) -> bool {
+        self.allowlist_enabled == other.allowlist_enabled && self.app_list() == other.app_list()
+    }
+
     pub fn is_excluded(&self, exe_name: &str) -> bool {
-        self.excluded_apps
+        self.is_listed(exe_name) != self.allowlist_enabled
+    }
+
+    pub fn is_listed(&self, exe_name: &str) -> bool {
+        self.app_list()
             .iter()
             .any(|e| e.trim().eq_ignore_ascii_case(exe_name.trim()))
     }
@@ -466,6 +509,8 @@ mod tests {
         assert_eq!(c.record.idle_minutes, 5);
         assert_eq!(c.record.idle_secs(), 300);
         assert!(c.record.excluded_apps.is_empty());
+        assert!(!c.record.allowlist_enabled);
+        assert_eq!(c.record.time_zone().fixed, None);
         assert!(c.reminders.sedentary.enabled);
         assert_eq!(c.reminders.sedentary.minutes, 50);
         assert!(!c.reminders.eye.enabled);
@@ -550,6 +595,9 @@ mod tests {
         c.appearance.accent = AccentPreset::Graphite;
         c.appearance.theme = ThemeMode::Dark;
         c.record.day_start_minute = 30;
+        c.record.utc_offset_minutes = Some(345);
+        c.record.allowlist_enabled = true;
+        c.record.allowed_apps.push("Code.exe".into());
         c.record.excluded_apps = vec!["a.exe".into()];
         c.reminders.app_limits.push(AppLimit {
             exe_name: "b.exe".into(),

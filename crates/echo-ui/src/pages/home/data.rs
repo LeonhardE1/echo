@@ -8,7 +8,7 @@ use std::path::PathBuf;
 
 use echo_core::convert::format_duration;
 use echo_core::convert::lines::{self, DailyContext, TimeOfDay};
-use echo_core::daytime::{self, DayStart, SystemTz, TimeZone};
+use echo_core::daytime::{self, ConfiguredTz, DayStart, TimeZone};
 use echo_core::ipc::LiveDelta;
 use echo_core::model::{AppId, DaySummary, DayTotal, TimeRange};
 use echo_core::{Db, stats};
@@ -19,7 +19,9 @@ use crate::pages::report::period::ReportPeriod;
 
 /// 一次刷新请求（界面线程发出）。
 pub struct Job {
+    pub refresh_report: bool,
     pub day_start: DayStart,
+    pub tz: ConfiguredTz,
     pub pipe_name: String,
 }
 
@@ -36,7 +38,7 @@ pub struct Output {
 #[derive(Default)]
 pub struct Worker {
     db: Option<Db>,
-    /// 上周的报告入口只在跨周或切换「一天的起点」后重查。
+    /// 进入首页时重查上周报告，定时刷新时复用。
     report: Option<(ReportPeriod, DayStart, Option<String>)>,
     names: HashMap<AppId, String>,
     icons_sent: HashSet<AppId>,
@@ -88,7 +90,7 @@ impl Worker {
     }
 
     pub fn run(&mut self, job: &Job) -> Output {
-        let tz = SystemTz;
+        let tz = job.tz;
         let start = job.day_start;
 
         let db = self.db();
@@ -134,7 +136,10 @@ impl Worker {
             names: &self.names,
             bobo_line,
         });
-        let report = self.weekly_report(summary.day, start);
+        if job.refresh_report {
+            self.report = None;
+        }
+        let report = self.weekly_report(summary.day, start, &tz);
         Output {
             view,
             icons,
@@ -143,7 +148,12 @@ impl Worker {
     }
 
     /// 统计上周时长可能遍历大量历史记录，不在首页首次绘制前同步执行。
-    fn weekly_report(&mut self, today: time::Date, start: DayStart) -> Option<String> {
+    fn weekly_report(
+        &mut self,
+        today: time::Date,
+        start: DayStart,
+        tz: &dyn TimeZone,
+    ) -> Option<String> {
         let p = ReportPeriod::latest(0, today);
         if let Some((week, day_start, text)) = &self.report
             && *week == p
@@ -151,7 +161,7 @@ impl Worker {
         {
             return text.clone();
         }
-        let range = daytime::days_range(p.first(), p.last(), start, &SystemTz);
+        let range = daytime::days_range(p.first(), p.last(), start, tz);
         let secs = stats::screen_secs(self.db.as_ref()?.conn(), range.into()).ok()?;
         let text =
             (secs > 0).then(|| format!("{} · 屏幕时间 {}", p.label(today), format_duration(secs)));

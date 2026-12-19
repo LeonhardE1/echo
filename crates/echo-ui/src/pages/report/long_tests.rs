@@ -69,6 +69,7 @@ fn week_long_report() {
     let r = week_report();
     let x = extras();
     let l = long::build(&LongInputs {
+        tz: &echo_core::daytime::FixedOffset(0),
         report: &r,
         extras: &x,
         period: ReportPeriod::Week(date!(2026 - 11 - 30)),
@@ -124,6 +125,7 @@ fn month_long_report_has_weekday_pattern() {
     let mut r = week_report();
     r.kind = ReportKind::Month;
     let l = long::build(&LongInputs {
+        tz: &echo_core::daytime::FixedOffset(0),
         report: &r,
         extras: &ReportExtras::default(),
         period: ReportPeriod::Month(2026, time::Month::December),

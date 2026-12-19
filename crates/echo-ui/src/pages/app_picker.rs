@@ -1,4 +1,4 @@
-//! 排除应用和应用额度的共用选择器。按最近使用时间排序需要聚合历史记录，在后台完成。
+//! 应用统计名单和应用额度的共用选择器。按最近使用时间排序需要聚合历史记录，在后台完成。
 use std::rc::Rc;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering};
@@ -29,7 +29,11 @@ impl From<Candidate> for AppChoice {
 
 pub fn setup(ui: &AppWindow, ctx: &Rc<AppCtx>) {
     let picker = ui.global::<AppPickerData>();
-    picker.on_filter(filter);
+    let settings = ctx.clone();
+    picker.on_filter(move |all, query, manual| {
+        let can_add = manual && !settings.config().record.is_listed(&query);
+        filter(all, query, can_add)
+    });
     let (weak, ctx) = (ui.as_weak(), ctx.clone());
     let latest = Arc::new(AtomicU64::new(0));
     picker.on_load(move |for_limits| {
@@ -58,7 +62,7 @@ pub fn setup(ui: &AppWindow, ctx: &Rc<AppCtx>) {
                     if for_limits {
                         !super::notifications::has_limit(&cfg, &c.exe)
                     } else {
-                        !cfg.record.is_excluded(&c.exe)
+                        !cfg.record.is_listed(&c.exe)
                     }
                 });
                 let _ = weak.upgrade_in_event_loop(move |ui| {
@@ -80,16 +84,33 @@ pub fn setup(ui: &AppWindow, ctx: &Rc<AppCtx>) {
     });
 }
 
-fn filter(all: ModelRc<AppChoice>, query: SharedString) -> ModelRc<AppChoice> {
+fn filter(all: ModelRc<AppChoice>, query: SharedString, manual: bool) -> ModelRc<AppChoice> {
     let q = query.trim().to_lowercase();
     if q.is_empty() {
         return all;
     }
-    ModelRc::new(VecModel::from(
-        all.iter()
-            .filter(|row| row.search_key.contains(&q))
-            .collect::<Vec<_>>(),
-    ))
+    let mut matches: Vec<_> = all
+        .iter()
+        .filter(|row| row.search_key.contains(&q))
+        .collect();
+    // 白名单启用后，未记录过的应用不会出现在数据库中。
+    let exe = query.trim();
+    if manual
+        && q.ends_with(".exe")
+        && q.len() > 4
+        && !exe.contains(['\\', '/', ':', '*', '?', '"', '<', '>', '|'])
+        && !matches.iter().any(|row| row.exe.eq_ignore_ascii_case(exe))
+    {
+        matches.insert(
+            0,
+            AppChoice::from(Candidate {
+                id: 0,
+                exe: exe.to_owned(),
+                label: "按文件名添加".into(),
+            }),
+        );
+    }
+    ModelRc::new(VecModel::from(matches))
 }
 
 /// 应用名首字（色块里显示）。
@@ -150,6 +171,19 @@ mod tests {
     }
 
     #[test]
+    fn allowlist_can_start_with_an_empty_database() {
+        let rows = filter(ModelRc::default(), "  Code.EXE ".into(), true);
+        assert_eq!(rows.row_data(0).unwrap().exe, "Code.EXE");
+        for q in ["Code", ".exe", r"C:\app.exe", "bad*.exe"] {
+            assert_eq!(filter(ModelRc::default(), q.into(), true).row_count(), 0);
+        }
+        assert_eq!(
+            filter(ModelRc::default(), "code.exe".into(), false).row_count(),
+            0
+        );
+    }
+
+    #[test]
     fn query_matches_label_or_exe() {
         let list = VecModel::from_slice(&[AppChoice::from(Candidate {
             id: 1,
@@ -157,8 +191,8 @@ mod tests {
             label: "KeePass Password Safe".into(),
         })]);
         for query in ["", "  KEEPASS.EXE ", "password"] {
-            assert_eq!(filter(list.clone(), query.into()).row_count(), 1);
+            assert_eq!(filter(list.clone(), query.into(), false).row_count(), 1);
         }
-        assert_eq!(filter(list, "chrome".into()).row_count(), 0);
+        assert_eq!(filter(list, "chrome".into(), false).row_count(), 0);
     }
 }

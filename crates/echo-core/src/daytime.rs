@@ -50,6 +50,20 @@ impl TimeZone for SystemTz {
     }
 }
 
+/// 仅覆盖日历换算的偏移。时间戳和经过时长仍使用 UTC 秒。
+#[derive(Debug, Clone, Copy)]
+pub struct ConfiguredTz<T = SystemTz> {
+    pub system: T,
+    pub fixed: Option<FixedOffset>,
+}
+
+impl<T: TimeZone> TimeZone for ConfiguredTz<T> {
+    fn offset_at(&self, ts: i64) -> i32 {
+        self.fixed
+            .map_or_else(|| self.system.offset_at(ts), |offset| offset.0)
+    }
+}
+
 /// 一天的起点（本地时间）。
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct DayStart {

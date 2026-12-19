@@ -5,7 +5,7 @@
 use std::cell::RefCell;
 use std::rc::Rc;
 
-use echo_core::daytime::{SystemTz, local_date};
+use echo_core::daytime::local_date;
 use echo_core::festival;
 use slint::ComponentHandle;
 use time::Date;
@@ -39,7 +39,7 @@ pub fn today(ctx: &AppCtx) -> Festive {
     if !ctx.config().rituals.holidays {
         return None;
     }
-    let date = local_date(now_unix(), &SystemTz);
+    let date = local_date(now_unix(), &ctx.config().record.time_zone());
     if let Some(hit) = CACHE.with(|c| {
         c.borrow()
             .as_ref()
@@ -57,7 +57,7 @@ pub fn today(ctx: &AppCtx) -> Festive {
     let installed = ctx
         .with_db(|db| db.installed_at().ok().flatten())
         .flatten()
-        .map(|ts| local_date(ts, &SystemTz));
+        .map(|ts| local_date(ts, &ctx.config().record.time_zone()));
     let value = festival::festival_for(date, birthday, installed).map(|f| {
         // 同一天固定用同一句，刷新时不跳来跳去
         let seed = date.to_julian_day().unsigned_abs() as u64;

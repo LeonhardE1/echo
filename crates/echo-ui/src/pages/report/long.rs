@@ -101,6 +101,7 @@ pub struct Long {
 }
 
 pub struct LongInputs<'a> {
+    pub tz: &'a dyn TimeZone,
     pub report: &'a Report,
     pub extras: &'a ReportExtras,
     pub period: ReportPeriod,
@@ -202,7 +203,7 @@ pub fn build(i: &LongInputs) -> Long {
     weekday(&mut l, r, i.today);
     hourly(&mut l, x, i.day_start);
     apps(&mut l, r, x);
-    l.records = records(r, x, i.day_start);
+    l.records = records(r, x, i.day_start, i.tz);
     keyboard(&mut l, r, x);
     let m = view::mouse(r);
     (l.mouse, l.mouse_decimals, l.mouse_unit) = (m.n1, m.n1_decimals, m.u1);
@@ -485,7 +486,7 @@ fn apps(l: &mut Long, r: &Report, x: &ReportExtras) {
     }
 }
 
-fn records(r: &Report, x: &ReportExtras, start: DayStart) -> Vec<Record> {
+fn records(r: &Report, x: &ReportExtras, start: DayStart, tz: &dyn TimeZone) -> Vec<Record> {
     let mut out = Vec::new();
     if let Some(d) = r.busiest_day {
         let more = compare_text_daily(d.secs, active_avg(r));
@@ -507,8 +508,8 @@ fn records(r: &Report, x: &ReportExtras, start: DayStart) -> Vec<Record> {
             value: format!("{} · {}", f.name, format_duration(f.secs())),
             sub: format!(
                 "{} {} 开始，中间没有切换应用",
-                short_day(f.start, &daytime::SystemTz),
-                clock_text(daytime::local_secs_of_day(f.start, &daytime::SystemTz))
+                short_day(f.start, tz),
+                clock_text(daytime::local_secs_of_day(f.start, tz))
             ),
         });
     }

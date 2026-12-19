@@ -213,10 +213,12 @@ pub fn set_excluded_by_exe(
     )?)
 }
 
-/// 让 `app.excluded` 与配置里的排除列表一致（在列表里的设为排除，其余取消），返回改动的行数。
+/// 让 `app.excluded` 与当前统计模式和名单一致，返回改动的行数。
 pub fn sync_excluded(conn: &Connection, record: &crate::config::Record) -> Result<usize, DbError> {
+    // 所有应用一起切换，避免读到只更新了一半的名单。
+    let tx = rusqlite::Transaction::new_unchecked(conn, rusqlite::TransactionBehavior::Immediate)?;
     let apps: Vec<(i64, String, bool)> = {
-        let mut stmt = conn.prepare("SELECT id, exe_name, excluded FROM app")?;
+        let mut stmt = tx.prepare("SELECT id, exe_name, excluded FROM app")?;
         let rows = stmt.query_map([], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)))?;
         rows.collect::<rusqlite::Result<_>>()?
     };
@@ -224,12 +226,13 @@ pub fn sync_excluded(conn: &Connection, record: &crate::config::Record) -> Resul
     for (id, exe, was) in apps {
         let want = record.is_excluded(&exe);
         if want != was {
-            changed += conn.execute(
+            changed += tx.execute(
                 "UPDATE app SET excluded = ?2 WHERE id = ?1",
                 params![id, want],
             )?;
         }
     }
+    tx.commit()?;
     Ok(changed)
 }
 

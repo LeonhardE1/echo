@@ -1,7 +1,7 @@
 //! 设置页（DESIGN 11.5）：外观 / 记录 / 隐私与数据 / 通用 / 关于。
 //!
-//! - 改设置一律走 `ctx.update_config`（写 config.toml 并给 daemon 发 `ReloadConfig`）；
-//! - 排除应用改动后，还要用读写连接把 db 里 `app.excluded` 同步成和配置一致；
+//! - 通过 AppCtx 保存设置（写 config.toml 并给 daemon 发 `ReloadConfig`）；
+//! - 统计名单改动后，还要用读写连接把 db 里 `app.excluded` 同步成和配置一致；
 //! - 暂停 / 恢复 / 状态走 daemon 管道；删除全部数据时先让 daemon 暂停，删完再恢复，避免写入冲突；
 //! - 导出、删除放到后台线程，结果用 `slint::invoke_from_event_loop` 交回界面线程。
 
@@ -12,13 +12,13 @@ use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering};
 
 use echo_core::Db;
-use echo_core::daytime::{self, SystemTz, TimeZone};
+use echo_core::daytime::{self, TimeZone};
 use echo_core::ipc::{PauseFor, Request, Response};
 use slint::{ComponentHandle, ModelRc, VecModel};
 
 use crate::app::AppCtx;
 use crate::ipc_client::{DEFAULT_TIMEOUT, request};
-use crate::{AppWindow, DeveloperData, ExcludedApp, Page, SettingsData, theme};
+use crate::{AppWindow, DeveloperData, ListedApp, Page, SettingsData, theme};
 
 /// 离开判定可选的分钟数（与 settings.slint 的 `idle-options` 一致）。
 const IDLE_OPTIONS: [u32; 5] = [3, 5, 10, 15, 30];
@@ -60,7 +60,7 @@ pub fn setup(ui: &AppWindow, ctx: &Rc<AppCtx>) {
     data.on_refresh_section(move |section| {
         let Some(ui) = weak.upgrade() else { return };
         match section {
-            1 => refresh_excluded(&ui, &c),
+            1 => refresh_listed(&ui, &c),
             2 => refresh_status(&ui, &c, &state),
             4 if ui.global::<DeveloperData>().get_enabled() => {
                 ui.global::<DeveloperData>().invoke_refresh()
@@ -112,7 +112,7 @@ fn setup_developer(ui: &AppWindow, ctx: &Rc<AppCtx>, state: &Rc<State>) {
         let d = daytime::logical_day(
             crate::clock::now_unix(),
             ctx.config().day_start(),
-            &SystemTz,
+            &ctx.config().record.time_zone(),
         );
         format!(
             "{} 月 {} 日 · {}",
@@ -163,6 +163,13 @@ fn load_from_config(ui: &AppWindow, ctx: &AppCtx) {
     data.set_accent_index(cfg.appearance.accent.index() as i32);
     data.set_theme_index(theme::theme_mode_index(cfg.appearance.theme));
     let r = &cfg.record;
+    data.set_allowlist(r.allowlist_enabled);
+    let zones = zone_options(r.time_zone().fixed.map(|offset| offset.0 / 60));
+    let index = zones
+        .iter()
+        .position(|m| Some(*m) == r.utc_offset_minutes)
+        .map_or(0, |i| i + 1);
+    data.set_zone_index(index as i32);
     data.set_day_start_index(day_start_index(r.day_start_hour, r.day_start_minute));
     data.set_day_start_text(format!("{}:{:02}", r.day_start_hour, r.day_start_minute).into());
     data.set_idle_index(idle_index(r.idle_minutes));
@@ -194,17 +201,47 @@ fn setup_appearance(ui: &AppWindow, ctx: &Rc<AppCtx>) {
 fn setup_record(ui: &AppWindow, ctx: &Rc<AppCtx>) {
     let data = ui.global::<SettingsData>();
 
+    let zones = zone_options(
+        ctx.config()
+            .record
+            .time_zone()
+            .fixed
+            .map(|offset| offset.0 / 60),
+    );
+    let mut labels = vec!["跟随系统".into()];
+    labels.extend(zones.iter().map(|&minutes| zone_label(minutes).into()));
+    data.set_zone_options(ModelRc::new(VecModel::from(labels)));
+
+    let (weak, c) = (ui.as_weak(), ctx.clone());
+    data.on_set_zone(move |i| {
+        let Some(ui) = weak.upgrade() else { return };
+        let minutes = if i == 0 {
+            None
+        } else {
+            let Some(&m) = zones.get((i - 1) as usize) else {
+                return;
+            };
+            Some(m)
+        };
+        save_record(&ui, &c, |r| r.utc_offset_minutes = minutes);
+    });
+
+    let (weak, c) = (ui.as_weak(), ctx.clone());
+    data.on_set_allowlist(move |enabled| {
+        let Some(ui) = weak.upgrade() else { return };
+        save_record(&ui, &c, |r| r.allowlist_enabled = enabled);
+    });
+
     let (weak, c) = (ui.as_weak(), ctx.clone());
     data.on_set_day_start(move |i| {
         let Some(ui) = weak.upgrade() else { return };
         let Some((h, m)) = day_start_from_index(i) else {
             return;
         };
-        c.update_config(|cfg| {
-            cfg.record.day_start_hour = h;
-            cfg.record.day_start_minute = m;
+        save_record(&ui, &c, |r| {
+            r.day_start_hour = h;
+            r.day_start_minute = m;
         });
-        load_from_config(&ui, &c);
     });
 
     let (weak, c) = (ui.as_weak(), ctx.clone());
@@ -213,33 +250,63 @@ fn setup_record(ui: &AppWindow, ctx: &Rc<AppCtx>) {
         let Some(&minutes) = usize::try_from(i).ok().and_then(|i| IDLE_OPTIONS.get(i)) else {
             return;
         };
-        c.update_config(|cfg| cfg.record.idle_minutes = minutes);
-        load_from_config(&ui, &c);
+        save_record(&ui, &c, |r| r.idle_minutes = minutes);
     });
 
     let (weak, c) = (ui.as_weak(), ctx.clone());
-    data.on_add_excluded(move |exe| {
+    data.on_add_listed(move |exe| {
         let Some(ui) = weak.upgrade() else { return };
         let exe = exe.trim().to_string();
-        if exe.is_empty() || c.config().record.is_excluded(&exe) {
+        if exe.is_empty() || c.config().record.is_listed(&exe) {
             return;
         }
-        c.update_config(|cfg| cfg.record.excluded_apps.push(exe));
-        sync_excluded_db(&c);
-        refresh_excluded(&ui, &c);
+        save_record(&ui, &c, |r| r.app_list_mut().push(exe));
     });
 
     let (weak, c) = (ui.as_weak(), ctx.clone());
-    data.on_remove_excluded(move |exe| {
+    data.on_remove_listed(move |exe| {
         let Some(ui) = weak.upgrade() else { return };
-        c.update_config(|cfg| {
-            cfg.record
-                .excluded_apps
+        save_record(&ui, &c, |r| {
+            r.app_list_mut()
                 .retain(|e| !e.trim().eq_ignore_ascii_case(exe.trim()));
         });
-        sync_excluded_db(&c);
-        refresh_excluded(&ui, &c);
     });
+}
+
+fn save_record(ui: &AppWindow, ctx: &AppCtx, edit: impl FnOnce(&mut echo_core::config::Record)) {
+    let old = ctx.config().record.clone();
+    let saved = ctx.update_record(edit);
+    ui.global::<SettingsData>().set_record_failed(!saved);
+    load_from_config(ui, ctx);
+    let cfg = ctx.config();
+    if !old.same_app_filter(&cfg.record) {
+        sync_excluded_db(ctx);
+        refresh_listed(ui, ctx);
+    }
+}
+
+/// 整点和常用的非整点 UTC 偏移。也保留配置文件中手动指定的分钟数。
+fn zone_options(current: Option<i32>) -> Vec<i32> {
+    let mut zones: Vec<_> = (-12..=14).map(|hour| hour * 60).collect();
+    zones.extend([
+        -570, -210, -150, 210, 270, 330, 345, 390, 525, 570, 630, 765, 825,
+    ]);
+    // 北京时间紧随「跟随系统」，其余按 UTC 偏移排列。
+    zones.sort_unstable_by_key(|&m| (m != 480, m));
+    // 手动配置的特殊偏移排在末尾，切换后其他选项的序号仍然稳定。
+    if let Some(m) = current
+        && !zones.contains(&m)
+    {
+        zones.push(m);
+    }
+    zones
+}
+
+fn zone_label(minutes: i32) -> String {
+    let sign = if minutes < 0 { '-' } else { '+' };
+    let m = minutes.abs();
+    let city = if minutes == 480 { " 北京" } else { "" };
+    format!("UTC{sign}{:02}:{:02}{city}", m / 60, m % 60)
 }
 
 /// 下拉框序号（0:00 起每半小时一项）；不在列表里的值返回 -1。
@@ -265,19 +332,19 @@ fn idle_index(minutes: u32) -> i32 {
         .map_or(-1, |i| i as i32)
 }
 
-/// 把配置里的排除列表（exe 名）配上数据库里的显示名，推给界面。
-fn refresh_excluded(ui: &AppWindow, ctx: &AppCtx) {
-    if ctx.config().record.excluded_apps.is_empty() {
-        ui.global::<SettingsData>().set_excluded(ModelRc::default());
+/// 把配置里的统计名单（exe 名）配上数据库里的显示名，推给界面。
+fn refresh_listed(ui: &AppWindow, ctx: &AppCtx) {
+    if ctx.config().record.app_list().is_empty() {
+        ui.global::<SettingsData>().set_listed(ModelRc::default());
         return;
     }
     let apps = ctx
         .with_db(|db| db.apps().unwrap_or_default())
         .unwrap_or_default();
-    let items: Vec<ExcludedApp> = ctx
+    let items: Vec<ListedApp> = ctx
         .config()
         .record
-        .excluded_apps
+        .app_list()
         .iter()
         .map(|exe| {
             let label = apps
@@ -287,14 +354,14 @@ fn refresh_excluded(ui: &AppWindow, ctx: &AppCtx) {
                     || exe.trim_end_matches(".exe").to_string(),
                     |a| a.label().to_string(),
                 );
-            ExcludedApp {
+            ListedApp {
                 exe: exe.as_str().into(),
                 label: label.into(),
             }
         })
         .collect();
     ui.global::<SettingsData>()
-        .set_excluded(ModelRc::new(VecModel::from(items)));
+        .set_listed(ModelRc::new(VecModel::from(items)));
 }
 
 /// 用读写连接让 `app.excluded` 与配置一致。数据库还不存在时什么也不做（不能替 daemon 建库）。
@@ -307,8 +374,8 @@ fn sync_excluded_db(ctx: &AppCtx) {
     }
     let record = ctx.config().record.clone();
     match Db::open(&path).and_then(|db| echo_core::export::sync_excluded(db.conn(), &record)) {
-        Ok(n) => echo_core::log_info!("排除列表已同步到数据库（{n} 个应用）"),
-        Err(e) => echo_core::log_error!("同步排除列表失败：{e}"),
+        Ok(n) => echo_core::log_info!("统计名单已同步到数据库（{n} 个应用）"),
+        Err(e) => echo_core::log_error!("同步统计名单失败：{e}"),
     }
 }
 
@@ -344,10 +411,10 @@ fn setup_privacy(ui: &AppWindow, ctx: &Rc<AppCtx>, state: &Rc<State>) {
         refresh_status(&ui, &c, &s);
     });
 
-    let (weak, s) = (ui.as_weak(), state.clone());
+    let (weak, c, s) = (ui.as_weak(), ctx.clone(), state.clone());
     data.on_export(move |json| {
         if let Some(ui) = weak.upgrade() {
-            start_export(&ui, &s, json);
+            start_export(&ui, &s, json, &c.config().record.time_zone());
         }
     });
 
@@ -369,6 +436,7 @@ fn setup_privacy(ui: &AppWindow, ctx: &Rc<AppCtx>, state: &Rc<State>) {
 /// 管道繁忙时可能等待 200ms，不在切页回调中等待。
 fn refresh_status(ui: &AppWindow, ctx: &AppCtx, state: &State) {
     let weak = ui.as_weak();
+    let tz = ctx.config().record.time_zone();
     let latest = state.status_seq.clone();
     let seq = latest.fetch_add(1, Ordering::Relaxed) + 1;
     ctx.pipe.enqueue(move |pipe| {
@@ -378,19 +446,19 @@ fn refresh_status(ui: &AppWindow, ctx: &AppCtx, state: &State) {
         let result = request(pipe, &Request::Status, DEFAULT_TIMEOUT);
         let _ = weak.upgrade_in_event_loop(move |ui| {
             if seq == latest.load(Ordering::Relaxed) {
-                apply_status(&ui, result);
+                apply_status(&ui, result, &tz);
             }
         });
     });
 }
 
-fn apply_status(ui: &AppWindow, result: std::io::Result<Response>) {
+fn apply_status(ui: &AppWindow, result: std::io::Result<Response>, tz: &dyn TimeZone) {
     let data = ui.global::<SettingsData>();
     match result {
         Ok(Response::Status(s)) => {
             data.set_daemon_running(true);
             data.set_paused(s.paused_until.is_some());
-            data.set_pause_status(pause_status_text(s.paused_until, s.now, &SystemTz).into());
+            data.set_pause_status(pause_status_text(s.paused_until, s.now, tz).into());
         }
         _ => {
             data.set_daemon_running(false);
@@ -420,7 +488,7 @@ fn now_unix() -> i64 {
 }
 
 /// 选目录 → 后台线程导出到 `<目录>\Echo 导出 YYYY-MM-DD` → 回到界面线程显示结果。
-fn start_export(ui: &AppWindow, state: &State, json: bool) {
+fn start_export(ui: &AppWindow, state: &State, json: bool, tz: &dyn TimeZone) {
     let data = ui.global::<SettingsData>();
     let Some(base) = folder_picker::pick(crate::window::hwnd(), "选择导出位置") else {
         return;
@@ -437,7 +505,7 @@ fn start_export(ui: &AppWindow, state: &State, json: bool) {
     let now = now_unix();
     let dir = base.join(format!(
         "Echo 导出 {}",
-        daytime::day_key(daytime::local_date(now, &SystemTz))
+        daytime::day_key(daytime::local_date(now, tz))
     ));
     *state.export_dir.borrow_mut() = Some(dir.clone());
     data.set_exporting(true);
@@ -726,6 +794,16 @@ mod tests {
         assert_eq!(day_start_index(7, 0), -1);
         assert_eq!(day_start_from_index(-1), None);
         assert_eq!(day_start_from_index(13), None);
+    }
+
+    #[test]
+    fn time_zone_choices() {
+        let zones = zone_options(Some(345));
+        assert_eq!(zones[0], 480);
+        assert_eq!(zones.iter().filter(|&&m| m == 345).count(), 1);
+        assert_eq!(zone_label(-210), "UTC-03:30");
+        assert_eq!(zone_label(345), "UTC+05:45");
+        assert_eq!(zone_label(0), "UTC+00:00");
     }
 
     #[test]

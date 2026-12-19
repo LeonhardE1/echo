@@ -16,7 +16,7 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::{Duration, Instant};
 
 use echo_core::config::{AccentPreset, Config};
-use echo_core::daytime::{self, SystemTz};
+use echo_core::daytime;
 use slint::platform::software_renderer::{MinimalSoftwareWindow, RepaintBufferType};
 use slint::platform::{Platform, WindowAdapter, WindowEvent};
 use slint::{ComponentHandle, LogicalSize, ModelRc, VecModel};
@@ -160,9 +160,10 @@ fn render(a: &RenderArgs) -> i32 {
         .map(|p| Config::load_or_default(&p))
         .unwrap_or_default();
     let start = config.day_start();
-    let today = daytime::logical_day(data::now_unix(), start, &SystemTz);
+    let tz = config.record.time_zone();
+    let today = daytime::logical_day(data::now_unix(), start, &tz);
     let loaded = data::open_db().and_then(|db| {
-        data::load(&db, a.period, start, today)
+        data::load(&db, a.period, start, today, tz)
             .map_err(|e| echo_core::log_error!("出图：查询失败：{e}"))
             .ok()
     });

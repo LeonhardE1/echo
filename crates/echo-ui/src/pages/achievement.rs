@@ -12,7 +12,6 @@ use std::rc::Rc;
 
 use echo_core::Db;
 use echo_core::achievements::{self, AchievementDef, AchievementStatus};
-use echo_core::daytime::SystemTz;
 use slint::{ComponentHandle, ModelRc, VecModel};
 
 use crate::app::AppCtx;
@@ -103,9 +102,9 @@ impl State {
     fn refresh_entry(&self) {
         let Some(ui) = self.ui.upgrade() else { return };
         let home = ui.global::<HomeData>();
-        let entry = self
-            .statuses()
-            .and_then(|list| view::home_entry(&list, now_unix(), &SystemTz));
+        let entry = self.statuses().and_then(|list| {
+            view::home_entry(&list, now_unix(), &self.ctx.config().record.time_zone())
+        });
         match entry {
             Some((title, text)) => {
                 home.set_achievement_title(title.into());
@@ -124,7 +123,7 @@ impl State {
             data.set_loading(false);
             return;
         };
-        let groups = view::groups(&list, now_unix(), &SystemTz);
+        let groups = view::groups(&list, now_unix(), &self.ctx.config().record.time_zone());
         data.set_total_count(list.len() as i32);
         data.set_unlocked_count(list.iter().filter(|s| s.is_unlocked()).count() as i32);
         if *self.groups.borrow() != groups {

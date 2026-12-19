@@ -227,11 +227,39 @@ impl Daemon {
         echo_core::log_info!("恢复记录");
     }
 
+    pub fn sync_app_filter(&self) {
+        if let Err(e) = echo_core::export::sync_excluded(self.db.conn(), &self.config.record) {
+            echo_core::log_error!("同步应用统计名单失败：{e}");
+        }
+    }
+
     pub fn reload_config(&mut self) {
-        self.config = Config::load_or_default(&self.config_path);
+        let next = match Config::load(&self.config_path) {
+            Ok(cfg) => cfg,
+            Err(e) => {
+                echo_core::log_warn!("配置读取失败，沿用当前记录规则：{e}");
+                return;
+            }
+        };
+        let filter_changed = !self.config.record.same_app_filter(&next.record);
+        self.config = next;
+        let fixed = self.config.record.time_zone().fixed;
+        if fixed != self.tz.fixed {
+            self.rec.invalidate_time();
+            self.tz.fixed = fixed;
+            self.tray.set_night(self.is_night(now_unix()));
+        }
+        if filter_changed {
+            self.sync_app_filter();
+            self.apps
+                .retain(|path, _| !self.config.record.is_excluded(file_name(path)));
+            self.rec.set_foreground(None, now_unix());
+            self.input.reset();
+        }
         self.rec.set_day_start(self.config.day_start());
         self.scheduler.on_config(&self.config);
         self.sync_foreground();
+        self.refresh_tray(now_unix());
         echo_core::log_info!("已重新读取配置");
     }
 
@@ -250,7 +278,7 @@ impl Daemon {
     }
 
     pub fn on_time_change(&mut self) {
-        self.tz.reload();
+        self.tz.system.reload();
         self.rec.invalidate_time();
     }
 

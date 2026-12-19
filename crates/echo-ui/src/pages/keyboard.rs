@@ -91,6 +91,7 @@ impl KeyboardState {
         let job = data::Job {
             period: self.period(),
             day_start: self.ctx.config().day_start(),
+            tz: self.ctx.config().record.time_zone(),
             pipe_name: self.ctx.pipe.name().to_string(),
         };
         let mut tx = self.tx.borrow_mut();

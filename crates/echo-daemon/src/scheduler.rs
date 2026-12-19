@@ -52,10 +52,12 @@ fn still_enabled(kind: &ReminderKind, cfg: &Config) -> bool {
         ReminderKind::Sedentary { .. } => r.sedentary.enabled,
         ReminderKind::EyeCare => r.eye.enabled,
         ReminderKind::LateNight { .. } => r.late_night.enabled,
-        ReminderKind::AppLimit { exe_name, .. } => r
-            .app_limits
-            .iter()
-            .any(|l| l.enabled && l.exe_name.eq_ignore_ascii_case(exe_name)),
+        ReminderKind::AppLimit { exe_name, .. } => {
+            !cfg.record.is_excluded(exe_name)
+                && r.app_limits
+                    .iter()
+                    .any(|l| l.enabled && l.exe_name.eq_ignore_ascii_case(exe_name))
+        }
     }
 }
 
@@ -170,7 +172,9 @@ impl Daemon {
             .reminders
             .app_limits
             .iter()
-            .filter(|l| l.enabled && l.minutes_per_day > 0)
+            .filter(|l| {
+                l.enabled && l.minutes_per_day > 0 && !self.config.record.is_excluded(&l.exe_name)
+            })
             .map(|l| l.exe_name.trim().to_string())
             .collect();
         if names.is_empty() {

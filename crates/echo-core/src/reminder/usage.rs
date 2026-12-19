@@ -19,7 +19,7 @@ pub fn app_usage_by_exe(
     let mut stmt = conn.prepare_cached(
         "SELECT a.exe_name, SUM(MIN(f.end_ts, ?2) - MAX(f.start_ts, ?1))
          FROM focus_span f JOIN app a ON a.id = f.app_id
-         WHERE f.start_ts < ?2 AND f.end_ts > ?1
+         WHERE a.excluded = 0 AND f.start_ts < ?2 AND f.end_ts > ?1
          GROUP BY a.exe_name COLLATE NOCASE",
     )?;
     let rows = stmt.query_map(params![range.start, range.end], |r| {

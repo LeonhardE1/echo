@@ -54,6 +54,21 @@ impl AppCtx {
     pub fn update_config(&self, f: impl FnOnce(&mut Config)) -> bool {
         let mut cfg = self.config.borrow_mut();
         f(&mut cfg);
+        self.save_config(&cfg)
+    }
+
+    /// 记录范围和时区必须与后台一致，保存失败时继续使用上一次的配置。
+    pub fn update_record(&self, f: impl FnOnce(&mut echo_core::config::Record)) -> bool {
+        let mut next = self.config().clone();
+        f(&mut next.record);
+        if !self.save_config(&next) {
+            return false;
+        }
+        self.config.replace(next);
+        true
+    }
+
+    fn save_config(&self, cfg: &Config) -> bool {
         let Some(path) = &self.config_path else {
             return false;
         };

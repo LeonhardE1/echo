@@ -1,6 +1,5 @@
 //! 把配置、预览和通知历史填进 `NotificationsData`。
 
-use echo_core::daytime::SystemTz;
 use echo_core::notifications::recent_notifications;
 use slint::{ComponentHandle, ModelRc, VecModel};
 
@@ -143,8 +142,24 @@ pub fn refresh_preview(ui: &AppWindow, ctx: &AppCtx) {
     let key = data.get_selected();
     let cfg = ctx.config().clone();
     let p = ctx
-        .with_db(|db| view::preview(&key, &cfg, Some(db), now_unix(), &SystemTz))
-        .unwrap_or_else(|| view::preview(&key, &cfg, None, now_unix(), &SystemTz));
+        .with_db(|db| {
+            view::preview(
+                &key,
+                &cfg,
+                Some(db),
+                now_unix(),
+                &ctx.config().record.time_zone(),
+            )
+        })
+        .unwrap_or_else(|| {
+            view::preview(
+                &key,
+                &cfg,
+                None,
+                now_unix(),
+                &ctx.config().record.time_zone(),
+            )
+        });
     data.set_preview(NotifPreview {
         card: p.card,
         pose: pose(p.illustration),
@@ -170,7 +185,7 @@ pub fn refresh_recent(ui: &AppWindow, ctx: &AppCtx) {
             kind: n.kind.into(),
             title: n.title.into(),
             body: n.body.replace('\n', "，").into(),
-            time: view::relative_time(n.ts, now, &SystemTz).into(),
+            time: view::relative_time(n.ts, now, &ctx.config().record.time_zone()).into(),
         })
         .collect();
     ui.global::<NotificationsData>()

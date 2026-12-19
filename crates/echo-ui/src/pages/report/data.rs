@@ -4,7 +4,7 @@
 
 use std::sync::mpsc;
 
-use echo_core::daytime::{self, DayStart, SystemTz};
+use echo_core::daytime::{self, ConfiguredTz, DayStart};
 use echo_core::{Db, report, stats};
 use time::Date;
 
@@ -29,9 +29,9 @@ pub fn load(
     period: ReportPeriod,
     start: DayStart,
     today: Date,
+    tz: ConfiguredTz,
 ) -> echo_core::db::Result<Loaded> {
     let conn = db.conn();
-    let tz = SystemTz;
     let since = stats::together_since(conn)?.map(|ts| daytime::logical_day(ts, start, &tz));
     let r = match period {
         ReportPeriod::Week(monday) => report::weekly_report(conn, monday, start, &tz)?,
@@ -61,6 +61,7 @@ pub fn load(
     });
     let extras = report::report_extras(conn, &r, start, &tz)?;
     let long = long::build(&LongInputs {
+        tz: &tz,
         report: &r,
         extras: &extras,
         period,
@@ -98,6 +99,7 @@ pub struct Job {
     pub seq: u64,
     pub period: ReportPeriod,
     pub day_start: DayStart,
+    pub tz: ConfiguredTz,
     pub today: Date,
 }
 
@@ -122,7 +124,7 @@ pub fn spawn_worker(deliver: fn(Output) -> bool) -> mpsc::Sender<Job> {
                     db = open_db();
                 }
                 let loaded = db.as_ref().and_then(|db| {
-                    load(db, job.period, job.day_start, job.today)
+                    load(db, job.period, job.day_start, job.today, job.tz)
                         .map_err(|e| echo_core::log_error!("报告：查询失败：{e}"))
                         .ok()
                 });

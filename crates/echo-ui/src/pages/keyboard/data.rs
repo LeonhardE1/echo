@@ -4,7 +4,7 @@
 
 use std::collections::HashMap;
 
-use echo_core::daytime::{self, DayStart, SystemTz, TimeZone};
+use echo_core::daytime::{self, ConfiguredTz, DayStart, TimeZone};
 use echo_core::ipc::LiveDelta;
 use echo_core::model::TimeRange;
 use echo_core::stats::{self, KeyboardSummary, MouseSummary};
@@ -18,6 +18,7 @@ use crate::ipc_client;
 pub struct Job {
     pub period: Period,
     pub day_start: DayStart,
+    pub tz: ConfiguredTz,
     pub pipe_name: String,
 }
 
@@ -125,7 +126,7 @@ impl Worker {
     }
 
     pub fn run(&mut self, job: &Job) -> Output {
-        let tz = SystemTz;
+        let tz = job.tz;
         let start = job.day_start;
 
         let db = self.db();

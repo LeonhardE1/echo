@@ -95,6 +95,32 @@ fn eye_care_every_20_minutes_when_enabled() {
 }
 
 #[test]
+fn fixed_zone_controls_day_boundary_and_deferred_reminders() {
+    let mut cfg = Config::default();
+    cfg.record.utc_offset_minutes = Some(480);
+    let now = local(datetime!(2026-12-12 00:40));
+    let tz = cfg.record.time_zone();
+    assert_eq!(
+        daytime::logical_day(now, cfg.day_start(), &tz),
+        date!(2026 - 12 - 11)
+    );
+    let next = daytime::day_range(date!(2026 - 12 - 11), cfg.day_start(), &tz).1;
+    assert_eq!(next, local(datetime!(2026-12-12 04:00)));
+    let mut st = ReminderState::default();
+    let mut game = tick(now, true);
+    game.dnd.fullscreen = true;
+    assert!(matches!(
+        st.tick(&game, &cfg, &tz).as_slice(),
+        [Decision::Defer(ReminderKind::LateNight { .. })]
+    ));
+    cfg.record.utc_offset_minutes = Some(-300);
+    let tz = cfg.record.time_zone();
+    assert!(st.tick(&tick(now + 60, true), &cfg, &tz).is_empty());
+    assert!(st.pending.is_empty());
+    assert_eq!(daytime::local_hour(now, &tz), 11);
+}
+
+#[test]
 fn late_night_once_per_night() {
     let cfg = Config::default();
     let mut st = ReminderState::default();

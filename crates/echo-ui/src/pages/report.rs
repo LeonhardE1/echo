@@ -24,7 +24,7 @@ use std::path::PathBuf;
 use std::rc::Rc;
 use std::sync::mpsc;
 
-use echo_core::daytime::{self, SystemTz};
+use echo_core::daytime;
 use slint::{ComponentHandle, Model, ModelRc, VecModel};
 use time::Date;
 
@@ -66,7 +66,11 @@ fn with_state(f: impl FnOnce(&Rc<ReportState>)) {
 }
 
 fn today(ctx: &AppCtx) -> Date {
-    daytime::logical_day(data::now_unix(), ctx.config().day_start(), &SystemTz)
+    daytime::logical_day(
+        data::now_unix(),
+        ctx.config().day_start(),
+        &ctx.config().record.time_zone(),
+    )
 }
 
 pub fn setup(ui: &AppWindow, ctx: &Rc<AppCtx>) {
@@ -160,6 +164,7 @@ impl ReportState {
             seq,
             period: p,
             day_start: self.ctx.config().day_start(),
+            tz: self.ctx.config().record.time_zone(),
             today,
         };
         let mut tx = self.tx.borrow_mut();

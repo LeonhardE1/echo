@@ -24,7 +24,7 @@ use std::collections::HashMap;
 use std::rc::Rc;
 use std::sync::mpsc;
 
-use echo_core::daytime::{self, SystemTz};
+use echo_core::daytime;
 use echo_core::model::AppId;
 use slint::{ComponentHandle, Image, Model, ModelRc, Rgba8Pixel, SharedPixelBuffer, VecModel};
 use time::Date;
@@ -157,7 +157,11 @@ pub fn setup(ui: &AppWindow, ctx: &Rc<AppCtx>) {
 }
 
 fn today(ctx: &AppCtx) -> Date {
-    daytime::logical_day(data::now_unix(), ctx.config().day_start(), &SystemTz)
+    daytime::logical_day(
+        data::now_unix(),
+        ctx.config().day_start(),
+        &ctx.config().record.time_zone(),
+    )
 }
 
 impl ScreenState {
@@ -214,6 +218,7 @@ impl ScreenState {
             period: self.period.get(),
             detail: self.detail.get(),
             day_start: self.ctx.config().day_start(),
+            tz: self.ctx.config().record.time_zone(),
             pipe_name: self.ctx.pipe.name().to_string(),
         };
         let mut tx = self.tx.borrow_mut();

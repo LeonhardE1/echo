@@ -1,10 +1,10 @@
-// 设置页专用的小部件：设置行、强调色圆点、排除应用选择器、确认对话框。
+// 设置页专用的小部件：设置行、强调色圆点、统计名单选择器、确认对话框。
 // 只被 pages/settings.slint 使用。
 
 import { Theme } from "../theme.slint";
 import { Label, Icon, Icons, Divider, Button, ButtonKind, Tooltip, FocusRing, KeyboardFocus } from "../components.slint";
 
-/// 可以加入排除列表的应用（来自数据库的 app 表，按最近使用排序）。
+/// 可以加入统计名单的应用（来自数据库的 app 表，按最近使用排序）。
 export struct AppChoice {
     id: int,
     exe: string,
@@ -18,7 +18,7 @@ export global AppPickerData {
     in property <[AppChoice]> all;
     in property <string> empty-text;
     callback load(for-limits: bool);
-    pure callback filter([AppChoice], string) -> [AppChoice];
+    pure callback filter([AppChoice], string, bool) -> [AppChoice];
 }
 
 /// 常驻分类栏。Tab 聚焦后可以通过上下键切换。
@@ -290,7 +290,7 @@ export component AppBadge {
     }
 }
 
-/// 排除应用和添加额度共用。先显示搜索框，等待期间输入的搜索词也会用于新结果。
+/// 统计名单和添加额度共用。先显示搜索框，等待期间输入的搜索词也会用于新结果。
 export component AppPicker {
     in property <bool> for-limits;
     callback picked(exe: string);
@@ -373,7 +373,7 @@ export component AppPicker {
                             }
                             if search.text == "": Label {
                                 width: 100%;
-                                text: "搜索应用";
+                                text: root.for-limits ? "搜索应用" : "搜索应用或输入文件名，如 Code.exe";
                                 color: Theme.text-3;
                             }
                         }
@@ -384,7 +384,7 @@ export component AppPicker {
 
                 // 固定行高，只实例化可见行和边缘行。结果变短时列表从顶部开始。
                 list := Flickable {
-                    property <[AppChoice]> items: AppPickerData.filter(AppPickerData.all, search.text);
+                    property <[AppChoice]> items: AppPickerData.filter(AppPickerData.all, search.text, !root.for-limits);
                     property <length> row-height: 40px;
                     property <int> first: max(0, floor(-self.content-y / self.row-height));
                     height: root.list-height;

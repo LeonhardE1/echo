@@ -53,7 +53,7 @@ pub struct Daemon {
     pub db: Db,
     pub config: Config,
     pub config_path: PathBuf,
-    pub tz: Win32Tz,
+    pub tz: daytime::ConfiguredTz<Win32Tz>,
     pub rec: Recorder,
     pub input: InputTracker,
     /// 小写 exe 路径 → app_id（只缓存没被排除的应用）
@@ -87,9 +87,12 @@ impl Daemon {
             own_pid: std::process::id(),
             db,
             rec: Recorder::new(config.day_start()),
+            tz: daytime::ConfiguredTz {
+                system: Win32Tz::load(),
+                fixed: config.record.time_zone().fixed,
+            },
             config,
             config_path,
-            tz: Win32Tz::load(),
             input: InputTracker::default(),
             apps: HashMap::new(),
             tray: Tray::new(hwnd),
@@ -116,6 +119,7 @@ impl Daemon {
 
     pub fn start(&mut self) {
         let now = now_unix();
+        self.sync_app_filter();
         let hwnd = self.hwnd;
         if !input::register(hwnd) {
             echo_core::log_error!("注册 Raw Input 失败");
@@ -309,7 +313,10 @@ impl Daemon {
         let day = daytime::logical_day(now, ds, &self.tz);
         let range = TimeRange::from(daytime::day_range(day, ds, &self.tz));
         let stored = stats::screen_secs(self.db.conn(), range).unwrap_or(0);
-        stored + self.rec.live_delta(now).focus_secs_in(range)
+        let mut live = self.rec.live_delta(now);
+        live.focus
+            .retain(|span| self.apps.values().any(|id| *id == span.app_id));
+        stored + live.focus_secs_in(range)
     }
 
     pub fn refresh_tray(&mut self, now: i64) {
