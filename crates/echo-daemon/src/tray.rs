@@ -28,6 +28,7 @@ pub const CMD_PAUSE_30: usize = 10;
 pub const CMD_PAUSE_60: usize = 11;
 pub const CMD_PAUSE_TOMORROW: usize = 12;
 pub const CMD_RESUME: usize = 13;
+pub const CMD_ELEVATE: usize = 20;
 pub const CMD_QUIT: usize = 99;
 
 const ICON_DAY: u16 = 101;
@@ -144,6 +145,8 @@ pub struct MenuModel {
     pub today: String,
     /// `Some(说明)` 表示暂停中
     pub paused: Option<String>,
+    /// 当前是否以管理员身份运行
+    pub elevated: bool,
 }
 
 /// 弹出右键菜单，返回选中的命令（0 = 取消）。TrackPopupMenu 会进入模态循环，调用方不能持有状态借用。
@@ -173,6 +176,12 @@ pub fn show_menu(hwnd: HWND, at: POINT, model: &MenuModel) -> usize {
                 add(sub, MF_STRING, CMD_PAUSE_TOMORROW, "直到明天");
                 add(menu, MF_STRING | MF_POPUP, sub as usize, "暂停记录");
             }
+        }
+        AppendMenuW(menu, MF_SEPARATOR, 0, std::ptr::null());
+        if model.elevated {
+            add(menu, MF_STRING | MF_GRAYED, 0, "已以管理员身份运行");
+        } else {
+            add(menu, MF_STRING, CMD_ELEVATE, "以管理员身份重启");
         }
         AppendMenuW(menu, MF_SEPARATOR, 0, std::ptr::null());
         add(menu, MF_STRING, CMD_QUIT, "退出");

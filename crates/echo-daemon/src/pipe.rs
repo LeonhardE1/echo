@@ -55,6 +55,16 @@ pub type Incoming = (usize, Result<Request, String>);
 impl PipeServer {
     pub fn start(name: &str) -> Option<PipeServer> {
         let wname = wide(name);
+        let sa = if crate::security::is_elevated() {
+            let sa = crate::security::SecurityAttrs::current_user_medium();
+            if sa.is_none() {
+                echo_core::log_warn!("构造跨完整性管道安全描述符失败，标准权限界面可能无法连接");
+            }
+            sa
+        } else {
+            None
+        };
+        let sa_ptr = sa.as_ref().map_or(std::ptr::null(), |s| s.as_ptr());
         let mut insts = Vec::with_capacity(INSTANCES);
         for i in 0..INSTANCES {
             let first = if i == 0 {
@@ -71,7 +81,7 @@ impl PipeServer {
                     BUF,
                     BUF,
                     0,
-                    std::ptr::null(),
+                    sa_ptr,
                 )
             });
             if pipe.0 == INVALID_HANDLE_VALUE {

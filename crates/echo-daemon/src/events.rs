@@ -298,6 +298,7 @@ impl Daemon {
         MenuModel {
             today: format!("今天 {}", format_duration(self.today_secs(now))),
             paused,
+            elevated: crate::security::is_elevated(),
         }
     }
 
@@ -434,10 +435,7 @@ pub fn spawn_update_check() {
     let Some(exe) = sibling_exe("Echo.exe").filter(|p| p.exists()) else {
         return;
     };
-    match std::process::Command::new(&exe)
-        .arg("--update-check")
-        .spawn()
-    {
+    match crate::security::spawn_ui(&exe, &["--update-check"]) {
         Ok(_) => echo_core::log_info!("已启动后台检查更新"),
         Err(e) => echo_core::log_warn!("启动检查更新失败：{e}"),
     }
@@ -448,7 +446,7 @@ pub fn open_echo() {
         return;
     };
     unsafe { AllowSetForegroundWindow(ASFW_ANY) };
-    if let Err(e) = std::process::Command::new(&exe).spawn() {
+    if let Err(e) = crate::security::spawn_ui(&exe, &[]) {
         echo_core::log_warn!("启动 Echo.exe 失败：{e}");
     }
 }

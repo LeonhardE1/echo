@@ -31,13 +31,9 @@ pub fn launch_card(kind: CardKind, args: &[String]) -> bool {
     };
     // 让卡片小窗能拿到前台
     unsafe { AllowSetForegroundWindow(ASFW_ANY) };
-    // std::process::Command 底层就是 CreateProcessW；子进程句柄随 Child 丢弃，不等待
-    match std::process::Command::new(&exe)
-        .arg("--card")
-        .arg(kind.as_arg())
-        .args(args)
-        .spawn()
-    {
+    let mut params = vec!["--card", kind.as_arg()];
+    params.extend(args.iter().map(String::as_str));
+    match crate::security::spawn_ui(&exe, &params) {
         Ok(_) => {
             echo_core::log_info!("已启动卡片 {}", kind.as_arg());
             true

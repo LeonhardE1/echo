@@ -15,7 +15,7 @@ use windows_sys::Win32::UI::Input::{
     RegisterRawInputDevices,
 };
 use windows_sys::Win32::UI::WindowsAndMessaging::{
-    GetCursorPos, RI_KEY_BREAK, RI_MOUSE_HWHEEL, RI_MOUSE_WHEEL, WHEEL_DELTA,
+    CURSORINFO, GetCursorInfo, RI_KEY_BREAK, RI_MOUSE_HWHEEL, RI_MOUSE_WHEEL, WHEEL_DELTA,
 };
 
 use crate::counts::Button;
@@ -130,29 +130,31 @@ impl InputTracker {
             }
         }
         if m.lLastX != 0 || m.lLastY != 0 || m.usFlags & MOUSE_MOVE_ABSOLUTE != 0 {
-            self.on_move(rec, now);
+            self.on_move(m, rec, now);
         }
     }
 
-    fn on_move(&mut self, rec: &mut Recorder, now: i64) {
+    fn on_move(&mut self, m: RAWMOUSE, rec: &mut Recorder, now: i64) {
         if rec.current_app().is_none() {
             self.last_pt = None;
             return;
         }
-        let mut p = POINT { x: 0, y: 0 };
-        if unsafe { GetCursorPos(&mut p) } == 0 {
+        let mut cursor = CURSORINFO {
+            cbSize: size_of::<CURSORINFO>() as u32,
+            ..Default::default()
+        };
+        if unsafe { GetCursorInfo(&mut cursor) } == 0 {
             self.last_pt = None;
             return;
         }
-        if let Some(last) = self.last_pt {
-            let (dx, dy) = ((p.x - last.x) as f64, (p.y - last.y) as f64);
-            let px = (dx * dx + dy * dy).sqrt();
-            if px > 0.0 && px < MAX_JUMP_PX {
-                let dpi = self.dpi_at(p);
-                rec.add_mouse_mm(px / dpi * MM_PER_INCH, now);
-            }
+        let p = cursor.ptScreenPos;
+        let Some(last) = self.last_pt.replace(p) else {
+            return;
+        };
+        let mm = move_mm(last, &cursor, &m, || self.dpi_at(p));
+        if mm > 0.0 {
+            rec.add_mouse_mm(mm, now);
         }
-        self.last_pt = Some(p);
     }
 
     /// 光标所在显示器的有效 DPI（缓存显示器矩形，离开矩形才重新查）。
@@ -206,5 +208,64 @@ impl InputTracker {
                 self.keys.release(vk);
             }
         }
+    }
+}
+
+/// 按屏幕像素计算里程。只有光标隐藏且被固定时才估算原始移动距离。
+/// Raw Input 不提供鼠标的实际 CPI，锁定时按 800 CPI 估算，避免受显示缩放影响。
+fn move_mm(last: POINT, cursor: &CURSORINFO, m: &RAWMOUSE, dpi: impl FnOnce() -> f64) -> f64 {
+    let p = cursor.ptScreenPos;
+    let px = (f64::from(p.x) - f64::from(last.x)).hypot(f64::from(p.y) - f64::from(last.y));
+    if px > 0.0 {
+        return if px < MAX_JUMP_PX {
+            px / dpi() * MM_PER_INCH
+        } else {
+            0.0
+        };
+    }
+    if cursor.flags != 0 || m.usFlags & MOUSE_MOVE_ABSOLUTE != 0 {
+        return 0.0;
+    }
+    const ESTIMATED_CPI: f64 = 800.0;
+    let counts = f64::from(m.lLastX).hypot(f64::from(m.lLastY));
+    counts / ESTIMATED_CPI * MM_PER_INCH
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use windows_sys::Win32::UI::WindowsAndMessaging::CURSOR_SHOWING;
+
+    #[test]
+    fn raw_motion_requires_a_hidden_stationary_cursor_and_relative_input() {
+        let center = POINT { x: 960, y: 540 };
+        let mut cursor = CURSORINFO {
+            ptScreenPos: center,
+            ..Default::default()
+        };
+        let mut mouse = RAWMOUSE {
+            lLastX: 3,
+            lLastY: 4,
+            ..Default::default()
+        };
+        assert_eq!(
+            move_mm(center, &cursor, &mouse, || 192.0),
+            5.0 / 800.0 * MM_PER_INCH
+        );
+        mouse.usFlags = MOUSE_MOVE_ABSOLUTE;
+        assert_eq!(move_mm(center, &cursor, &mouse, || 96.0), 0.0);
+        mouse.usFlags = 0;
+        cursor.flags = CURSOR_SHOWING;
+        let edge = POINT { x: 0, y: 100 };
+        cursor.ptScreenPos = edge;
+        assert_eq!(move_mm(edge, &cursor, &mouse, || 96.0), 0.0);
+        assert_eq!(
+            move_mm(POINT { x: 6, y: 108 }, &cursor, &mouse, || 96.0),
+            10.0 / 96.0 * MM_PER_INCH
+        );
+        assert_eq!(
+            move_mm(POINT { x: 2000, y: 100 }, &cursor, &mouse, || 96.0),
+            0.0
+        );
     }
 }

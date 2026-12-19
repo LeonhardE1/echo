@@ -10,8 +10,9 @@ use windows_sys::Win32::Graphics::Gdi::{
     DeleteObject, GetDIBits, GetObjectW, HBITMAP, HDC,
 };
 use windows_sys::Win32::Storage::FileSystem::{
-    GetFileVersionInfoSizeW, GetFileVersionInfoW, VerQueryValueW,
+    GetFileVersionInfoSizeW, GetFileVersionInfoW, GetLogicalDrives, QueryDosDeviceW, VerQueryValueW,
 };
+use windows_sys::Win32::System::LibraryLoader::{GetModuleHandleW, GetProcAddress};
 use windows_sys::Win32::System::Threading::{
     OpenProcess, PROCESS_NAME_WIN32, PROCESS_QUERY_LIMITED_INFORMATION, QueryFullProcessImageNameW,
 };
@@ -23,7 +24,14 @@ use crate::win::{OwnedHandle, from_wide, wide};
 pub const ICON_SIZE: u32 = 32;
 
 /// 进程的完整 exe 路径。
+///
+/// 先走 `OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION)`；遇到 BattlEye / Vanguard / ACE 等
+/// 反作弊驱动拦截 `OpenProcess` 时，退回无需打开进程句柄的 `NtQuerySystemInformation(SystemProcessIdInformation)`。
 pub fn process_path(pid: u32) -> Option<String> {
+    process_path_via_open(pid).or_else(|| process_path_via_nt(pid))
+}
+
+fn process_path_via_open(pid: u32) -> Option<String> {
     let h = OwnedHandle(unsafe { OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, FALSE, pid) });
     if !h.is_valid() {
         return None;
@@ -33,6 +41,116 @@ pub fn process_path(pid: u32) -> Option<String> {
     let ok =
         unsafe { QueryFullProcessImageNameW(h.0, PROCESS_NAME_WIN32, buf.as_mut_ptr(), &mut len) };
     (ok != 0 && len > 0).then(|| String::from_utf16_lossy(&buf[..len as usize]))
+}
+
+const SYSTEM_PROCESS_ID_INFORMATION: u32 = 0x58;
+const STATUS_INFO_LENGTH_MISMATCH: i32 = 0xC000_0004_u32 as i32;
+
+#[repr(C)]
+struct UnicodeString {
+    length: u16,
+    maximum_length: u16,
+    buffer: *mut u16,
+}
+
+#[repr(C)]
+struct SystemProcessIdInformation {
+    process_id: *mut c_void,
+    image_name: UnicodeString,
+}
+
+type NtQuerySystemInformationFn = unsafe extern "system" fn(u32, *mut c_void, u32, *mut u32) -> i32;
+
+fn process_path_via_nt(pid: u32) -> Option<String> {
+    let ntdll = unsafe { GetModuleHandleW(wide("ntdll.dll").as_ptr()) };
+    if ntdll.is_null() {
+        return None;
+    }
+    let proc = unsafe { GetProcAddress(ntdll, c"NtQuerySystemInformation".as_ptr().cast()) }?;
+    // SAFETY: GetProcAddress 返回的符号就是 ntdll!NtQuerySystemInformation，签名与 Windows SDK 一致。
+    let nt_query: NtQuerySystemInformationFn = unsafe { std::mem::transmute(proc) };
+
+    let mut buf = vec![0u16; 512];
+    let mut info = SystemProcessIdInformation {
+        process_id: pid as usize as *mut c_void,
+        image_name: UnicodeString {
+            length: 0,
+            maximum_length: (buf.len() * size_of::<u16>()) as u16,
+            buffer: buf.as_mut_ptr(),
+        },
+    };
+    let info_size = size_of::<SystemProcessIdInformation>() as u32;
+    let mut status = unsafe {
+        nt_query(
+            SYSTEM_PROCESS_ID_INFORMATION,
+            (&raw mut info).cast(),
+            info_size,
+            std::ptr::null_mut(),
+        )
+    };
+    if status == STATUS_INFO_LENGTH_MISMATCH && info.image_name.maximum_length > 0 {
+        let needed = (info.image_name.maximum_length as usize).div_ceil(size_of::<u16>());
+        buf.resize(needed, 0);
+        info.image_name.length = 0;
+        info.image_name.maximum_length =
+            (buf.len() * size_of::<u16>()).min(u16::MAX as usize) as u16;
+        info.image_name.buffer = buf.as_mut_ptr();
+        status = unsafe {
+            nt_query(
+                SYSTEM_PROCESS_ID_INFORMATION,
+                (&raw mut info).cast(),
+                info_size,
+                std::ptr::null_mut(),
+            )
+        };
+    }
+    if status < 0 || info.image_name.length == 0 {
+        return None;
+    }
+    let len = (info.image_name.length as usize / size_of::<u16>()).min(buf.len());
+    let nt_path = String::from_utf16_lossy(&buf[..len]);
+    Some(nt_path_to_win32(&nt_path))
+}
+
+/// 把 `\Device\HarddiskVolume3\...` 转成 `C:\...`；无法映射时保留原 NT 路径（至少能提取 exe 名）。
+fn nt_path_to_win32(nt_path: &str) -> String {
+    let mask = unsafe { GetLogicalDrives() };
+    let mut dev_buf = [0u16; 512];
+    for i in 0..26u8 {
+        if mask & (1 << i) == 0 {
+            continue;
+        }
+        let drive = (b'A' + i) as char;
+        let query = [u16::from(b'A' + i), u16::from(b':'), 0];
+        let n =
+            unsafe { QueryDosDeviceW(query.as_ptr(), dev_buf.as_mut_ptr(), dev_buf.len() as u32) };
+        if n == 0 {
+            continue;
+        }
+        let device = from_wide(&dev_buf[..n.min(dev_buf.len() as u32) as usize]);
+        if let Some(win32) = replace_nt_prefix(nt_path, &device, drive) {
+            return win32;
+        }
+    }
+    replace_mup_prefix(nt_path).unwrap_or_else(|| nt_path.to_string())
+}
+
+fn replace_nt_prefix(nt_path: &str, device: &str, drive: char) -> Option<String> {
+    if device.is_empty() || nt_path.len() < device.len() {
+        return None;
+    }
+    let (head, tail) = nt_path.split_at_checked(device.len())?;
+    if head.eq_ignore_ascii_case(device) && (tail.is_empty() || tail.starts_with('\\')) {
+        Some(format!("{drive}:{tail}"))
+    } else {
+        None
+    }
+}
+
+fn replace_mup_prefix(nt_path: &str) -> Option<String> {
+    const MUP: &str = r"\Device\Mup\";
+    let (head, tail) = nt_path.split_at_checked(MUP.len())?;
+    head.eq_ignore_ascii_case(MUP).then(|| format!(r"\\{tail}"))
 }
 
 pub fn file_name(path: &str) -> &str {
@@ -221,5 +339,34 @@ mod tests {
             assert_eq!(&png[1..4], b"PNG");
             assert_eq!(&png[16..24], &[0, 0, 0, 32, 0, 0, 0, 32]);
         }
+    }
+
+    #[test]
+    fn nt_fallback_resolves_own_exe_and_handles_volume_boundaries() {
+        let pid = std::process::id();
+        let via_open = process_path_via_open(pid).expect("OpenProcess 路径");
+        let via_nt = process_path_via_nt(pid).expect("NtQuerySystemInformation 路径");
+        assert!(via_nt.eq_ignore_ascii_case(&via_open));
+
+        assert_eq!(
+            replace_nt_prefix(
+                r"\Device\HarddiskVolume10\Games\EFT\EscapeFromTarkov.exe",
+                r"\Device\HarddiskVolume1",
+                'C',
+            ),
+            None
+        );
+        assert_eq!(
+            replace_nt_prefix(
+                r"\Device\HarddiskVolume10\Games\EFT\EscapeFromTarkov.exe",
+                r"\Device\HarddiskVolume10",
+                'D',
+            ),
+            Some(r"D:\Games\EFT\EscapeFromTarkov.exe".into())
+        );
+        assert_eq!(
+            replace_mup_prefix(r"\Device\Mup\nas\games\lol.exe"),
+            Some(r"\\nas\games\lol.exe".into())
+        );
     }
 }
