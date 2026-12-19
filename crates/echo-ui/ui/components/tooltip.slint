@@ -22,6 +22,7 @@ export global TooltipState {
     in-out property <length> anchor-y;
     in-out property <length> anchor-width;
     in-out property <length> anchor-height;
+    in-out property <bool> prefer-side;
 
     public function hide() {
         shown = false;
@@ -30,8 +31,12 @@ export global TooltipState {
 
 /// 放在目标元素里面（铺满父元素，不参与布局）。`active` 为 true 持续 300ms 后显示。
 export component Tooltip {
+    width: 100%;
+    height: 100%;
+
     in property <string> text;
     in property <bool> active;
+    in property <bool> prefer-side;
 
     property <bool> want: root.active && root.text != "";
     property <bool> mine;
@@ -61,6 +66,7 @@ export component Tooltip {
             TooltipState.anchor-y = root.absolute-position.y;
             TooltipState.anchor-width = root.width;
             TooltipState.anchor-height = root.height;
+            TooltipState.prefer-side = root.prefer-side;
             TooltipState.shown = true;
             root.mine = true;
         }
@@ -69,19 +75,29 @@ export component Tooltip {
 
 /// 放在 AppWindow 的最后（最上层）。只绘制，不接收鼠标。
 export component TooltipLayer {
+    // 锚点使用窗口坐标，浮层也必须覆盖整个窗口。
+    width: 100%;
+    height: 100%;
+
     property <length> gap: 6px;
     property <length> margin: 8px;
     property <length> max-text-width: 280px;
 
     tip := Rectangle {
+        property <length> right-x: TooltipState.anchor-x + TooltipState.anchor-width + root.gap;
+        property <length> left-x: TooltipState.anchor-x - root.gap - self.width;
+        property <bool> fits-right: self.right-x + self.width + root.margin <= root.width;
+        property <bool> beside: TooltipState.prefer-side && (self.fits-right || self.left-x >= root.margin);
         property <length> below: TooltipState.anchor-y + TooltipState.anchor-height + root.gap;
+        property <length> target-x: self.beside ? (self.fits-right ? self.right-x : self.left-x)
+            : TooltipState.anchor-x + (TooltipState.anchor-width - self.width) / 2;
+        property <length> target-y: self.beside ? TooltipState.anchor-y + (TooltipState.anchor-height - self.height) / 2
+            : self.below + self.height + root.margin <= root.height ? self.below
+            : TooltipState.anchor-y - root.gap - self.height;
         width: min(probe.preferred-width, root.max-text-width) + 2 * Theme.space-8;
         height: body.preferred-height;
-        x: max(root.margin, min(root.width - self.width - root.margin,
-            TooltipState.anchor-x + (TooltipState.anchor-width - self.width) / 2));
-        y: self.below + self.height + root.margin <= root.height
-            ? self.below
-            : TooltipState.anchor-y - root.gap - self.height;
+        x: clamp(self.target-x, root.margin, root.width - self.width - root.margin);
+        y: clamp(self.target-y, root.margin, root.height - self.height - root.margin);
 
         background: Theme.text;
         border-radius: Theme.radius-sm;

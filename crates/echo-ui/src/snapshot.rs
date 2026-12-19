@@ -448,6 +448,28 @@ mod tests {
         };
         let y = find_color(250).expect("时间色带应按应用颜色绘制") + 5.;
         let tip = ui.global::<TooltipState>();
+        // 等待悬停延迟和淡入结束，检查提示框实际绘制的位置。
+        let check_tooltip = |x, y, sample_x: usize| {
+            window.dispatch_event(WindowEvent::PointerMoved {
+                position: LogicalPosition::new(x, y),
+            });
+            advance(1);
+            advance(400);
+            ui.window().take_snapshot().unwrap();
+            advance(200);
+            let shot = ui.window().take_snapshot().unwrap();
+            assert!(tip.get_shown());
+            assert!(tip.get_anchor_width() > 0. && tip.get_anchor_height() > 0.);
+            let background = ui.global::<Theme>().get_text();
+            let pixel = shot.as_slice()[y as usize * shot.width() as usize + sample_x];
+            assert_eq!(
+                (pixel.r, pixel.g, pixel.b),
+                (background.red(), background.green(), background.blue()),
+                "悬停 ({x}, {y}) 时，({sample_x}, {y}) 应在提示框内"
+            );
+        };
+        // 取按钮右侧提示框的内边距，避开文字。
+        check_tooltip(32., 120., 66);
         for (x, text) in [(250., "A"), (600., "B"), (880., "")] {
             window.dispatch_event(WindowEvent::PointerMoved {
                 position: LogicalPosition::new(x, y),
@@ -463,6 +485,11 @@ mod tests {
         let screen = ui.global::<ScreenData>();
         screen.set_has_data(true);
         screen.set_loading(false);
+        let bar = crate::ScreenBar {
+            tip: "12月19日 周六 · 25 分钟\nMicrosoft Edge Beta  13 分钟\nEcho  12 分钟".into(),
+            ..Default::default()
+        };
+        screen.set_bars(ModelRc::new(VecModel::from(vec![bar; 7])));
         screen.set_apps(ModelRc::new(VecModel::from(
             (0..300)
                 .map(|i| ScreenAppRow {
@@ -479,6 +506,10 @@ mod tests {
         advance(1);
         advance(600);
         ui.window().take_snapshot().unwrap();
+        ui.global::<Theme>().set_dark(true);
+        // 周六的长提示在右侧放不下，应贴着该列左边显示。
+        check_tooltip(747., 394., 684);
+        ui.global::<Theme>().set_dark(false);
         window.dispatch_event(WindowEvent::PointerScrolled {
             position: LogicalPosition::new(480., 310.),
             delta_x: 0.,

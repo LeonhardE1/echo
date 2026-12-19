@@ -142,6 +142,7 @@ export component NavItem {
 
     FocusRing { show: focus.show-ring; radius: Theme.radius-md; }
     Tooltip {
+        prefer-side: true;
         text: root.text + "   " + root.shortcut;
         active: ta.has-hover && !ta.pressed;
     }
