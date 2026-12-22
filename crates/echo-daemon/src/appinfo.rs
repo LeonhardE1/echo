@@ -23,12 +23,17 @@ use crate::win::{OwnedHandle, from_wide, wide};
 
 pub const ICON_SIZE: u32 = 32;
 
-/// 进程的完整 exe 路径。
+/// 进程的完整 exe 路径；最后的全量进程表兜底可能只有 exe 文件名（没有目录）。
 ///
 /// 先走 `OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION)`；遇到 BattlEye / Vanguard / ACE 等
-/// 反作弊驱动拦截 `OpenProcess` 时，退回无需打开进程句柄的 `NtQuerySystemInformation(SystemProcessIdInformation)`。
+/// 反作弊驱动拦截 `OpenProcess` 时，退回无需打开进程句柄的
+/// `NtQuerySystemInformation(SystemProcessIdInformation)`；再退回全量进程表
+/// `SystemProcessInformation`（该途径通常只拿得到 exe 文件名，调用方会按文件名
+/// 复用已登记的完整路径，或退回以文件名登记，至少保住时长和键鼠归属）。
 pub fn process_path(pid: u32) -> Option<String> {
-    process_path_via_open(pid).or_else(|| process_path_via_nt(pid))
+    process_path_via_open(pid)
+        .or_else(|| process_path_via_nt(pid))
+        .or_else(|| process_path_via_nt_system(pid))
 }
 
 fn process_path_via_open(pid: u32) -> Option<String> {
@@ -44,6 +49,7 @@ fn process_path_via_open(pid: u32) -> Option<String> {
 }
 
 const SYSTEM_PROCESS_ID_INFORMATION: u32 = 0x58;
+const SYSTEM_PROCESS_INFORMATION: u32 = 0x05;
 const STATUS_INFO_LENGTH_MISMATCH: i32 = 0xC000_0004_u32 as i32;
 
 #[repr(C)]
@@ -61,14 +67,19 @@ struct SystemProcessIdInformation {
 
 type NtQuerySystemInformationFn = unsafe extern "system" fn(u32, *mut c_void, u32, *mut u32) -> i32;
 
-fn process_path_via_nt(pid: u32) -> Option<String> {
+fn nt_query_fn() -> Option<NtQuerySystemInformationFn> {
     let ntdll = unsafe { GetModuleHandleW(wide("ntdll.dll").as_ptr()) };
     if ntdll.is_null() {
         return None;
     }
     let proc = unsafe { GetProcAddress(ntdll, c"NtQuerySystemInformation".as_ptr().cast()) }?;
     // SAFETY: GetProcAddress 返回的符号就是 ntdll!NtQuerySystemInformation，签名与 Windows SDK 一致。
-    let nt_query: NtQuerySystemInformationFn = unsafe { std::mem::transmute(proc) };
+    let query: NtQuerySystemInformationFn = unsafe { std::mem::transmute(proc) };
+    Some(query)
+}
+
+fn process_path_via_nt(pid: u32) -> Option<String> {
+    let nt_query = nt_query_fn()?;
 
     let mut buf = vec![0u16; 512];
     let mut info = SystemProcessIdInformation {
@@ -110,6 +121,117 @@ fn process_path_via_nt(pid: u32) -> Option<String> {
     let len = (info.image_name.length as usize / size_of::<u16>()).min(buf.len());
     let nt_path = String::from_utf16_lossy(&buf[..len]);
     Some(nt_path_to_win32(&nt_path))
+}
+
+/// `SYSTEM_PROCESS_INFORMATION` 中到 `UniqueProcessId` 为止的前缀。
+/// 后续字段不关心，用 `NextEntryOffset` 遍历整个变长数组。
+#[repr(C)]
+#[allow(dead_code)] // 字段只用于确定布局和 offset_of!
+struct SystemProcessInfoHeader {
+    next_entry_offset: u32,
+    number_of_threads: u32,
+    working_set_private_size: i64,
+    hard_fault_count: u32,
+    number_of_threads_high_watermark: u32,
+    cycle_time: u64,
+    create_time: i64,
+    user_time: i64,
+    kernel_time: i64,
+    image_name: UnicodeString,
+    base_priority: i32,
+    unique_process_id: *mut c_void,
+}
+
+/// 全量进程表兜底：`NtQuerySystemInformation(SystemProcessInformation)` 列出所有进程的
+/// 映像名，不依赖逐个打开进程句柄；单 PID 查询被反作弊拦截时仍可能可用。
+/// 注意这里只有 exe 文件名（没有目录），调用方不能用它直接做文件描述/图标。
+fn process_path_via_nt_system(pid: u32) -> Option<String> {
+    let nt_query = nt_query_fn()?;
+    let mut size: u32 = 256 * 1024;
+    for _ in 0..6 {
+        let words = (size as usize).div_ceil(size_of::<u64>());
+        let mut buf = vec![0u64; words];
+        let mut needed: u32 = 0;
+        let status = unsafe {
+            nt_query(
+                SYSTEM_PROCESS_INFORMATION,
+                buf.as_mut_ptr().cast(),
+                (buf.len() * size_of::<u64>()) as u32,
+                &mut needed,
+            )
+        };
+        if status == STATUS_INFO_LENGTH_MISMATCH {
+            let next = if needed > size {
+                needed
+            } else {
+                size.saturating_mul(2)
+            };
+            if next <= size || next > 64 * 1024 * 1024 {
+                return None;
+            }
+            size = next;
+            continue;
+        }
+        if status < 0 {
+            return None;
+        }
+        let bytes = unsafe {
+            std::slice::from_raw_parts(buf.as_ptr().cast::<u8>(), buf.len() * size_of::<u64>())
+        };
+        return find_process_image(bytes, pid).map(|p| nt_path_to_win32(&p));
+    }
+    None
+}
+
+/// 在 `SystemProcessInformation` 返回的变长数组里按 PID 找 `ImageName`。
+fn find_process_image(bytes: &[u8], pid: u32) -> Option<String> {
+    let pid_off = std::mem::offset_of!(SystemProcessInfoHeader, unique_process_id);
+    let image_off = std::mem::offset_of!(SystemProcessInfoHeader, image_name);
+    let min_len = (pid_off + size_of::<usize>()).max(image_off + size_of::<UnicodeString>());
+    let mut off = 0usize;
+    while off + min_len <= bytes.len() {
+        // SAFETY: off + min_len <= bytes.len()，用 read_unaligned 读取边界内的字段。
+        let entry = unsafe { bytes.as_ptr().add(off) };
+        let entry_pid = unsafe { entry.add(pid_off).cast::<usize>().read_unaligned() } as u32;
+        if entry_pid == pid {
+            // SAFETY: 同上，image_name 位于该条目内。
+            let image = unsafe {
+                entry
+                    .add(image_off)
+                    .cast::<UnicodeString>()
+                    .read_unaligned()
+            };
+            let byte_len = image.length as usize;
+            if byte_len > 0 && byte_len.is_multiple_of(2) && !image.buffer.is_null() {
+                let start = bytes.as_ptr() as usize;
+                let ptr = image.buffer as usize;
+                let in_buffer = ptr.is_multiple_of(2)
+                    && ptr >= start
+                    && ptr
+                        .checked_add(byte_len)
+                        .is_some_and(|end| end <= start + bytes.len());
+                if in_buffer {
+                    // SAFETY: 范围与对齐已在上方检查，长度为偶数个 UTF-16 码元。
+                    let name = unsafe { std::slice::from_raw_parts(image.buffer, byte_len / 2) };
+                    return Some(String::from_utf16_lossy(name));
+                }
+            }
+            return None;
+        }
+        // SAFETY: off + min_len <= bytes.len()，能读到 NextEntryOffset。
+        let next = unsafe { entry.cast::<u32>().read_unaligned() } as usize;
+        if next == 0 {
+            break;
+        }
+        let Some(new_off) = off.checked_add(next) else {
+            break;
+        };
+        if new_off <= off || new_off >= bytes.len() {
+            break;
+        }
+        off = new_off;
+    }
+    None
 }
 
 /// 把 `\Device\HarddiskVolume3\...` 转成 `C:\...`；无法映射时保留原 NT 路径（至少能提取 exe 名）。
@@ -346,7 +468,13 @@ mod tests {
         let pid = std::process::id();
         let via_open = process_path_via_open(pid).expect("OpenProcess 路径");
         let via_nt = process_path_via_nt(pid).expect("NtQuerySystemInformation 路径");
+        let via_list = process_path_via_nt_system(pid).expect("全量进程表路径");
         assert!(via_nt.eq_ignore_ascii_case(&via_open));
+        // 全量进程表只有 exe 文件名，没有完整目录；文件名必须一致，路径由调用方兜底。
+        assert!(
+            file_name(&via_list).eq_ignore_ascii_case(file_name(&via_open)),
+            "via_list={via_list} via_open={via_open}"
+        );
 
         assert_eq!(
             replace_nt_prefix(

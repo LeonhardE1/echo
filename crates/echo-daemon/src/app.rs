@@ -72,6 +72,8 @@ pub struct Daemon {
     last_minute: i64,
     pub paused_until: Option<i64>,
     pub last_fg: HWND,
+    /// 上一次前台窗口解析失败（反作弊/受保护进程等）；tick 会继续重试，而不是等下一次切窗。
+    pub fg_unresolved: bool,
     pub media_source: Option<idle::Source>,
     pub uwp_retries: u32,
     pub quitting: bool,
@@ -109,6 +111,7 @@ impl Daemon {
             last_minute: now / 60,
             paused_until: None,
             last_fg: std::ptr::null_mut(),
+            fg_unresolved: false,
             media_source: None,
             uwp_retries: 0,
             quitting: false,
@@ -335,7 +338,7 @@ impl Daemon {
             self.resume(now);
         }
         let fg = unsafe { GetForegroundWindow() };
-        if self.rec.is_recording() && fg != self.last_fg {
+        if self.rec.is_recording() && (fg != self.last_fg || self.fg_unresolved) {
             self.on_foreground(fg);
         }
 
