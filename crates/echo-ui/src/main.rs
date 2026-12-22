@@ -8,6 +8,7 @@
 mod app;
 mod card;
 mod clock;
+mod file_dialog;
 mod fonts;
 mod ipc_client;
 mod pages;
