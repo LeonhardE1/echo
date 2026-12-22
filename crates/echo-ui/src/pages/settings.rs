@@ -13,6 +13,7 @@ use std::sync::atomic::{AtomicU64, Ordering};
 
 use echo_core::Db;
 use echo_core::daytime::{self, TimeZone};
+use echo_core::import::ImportSummary;
 use echo_core::ipc::{PauseFor, Request, Response};
 use slint::{ComponentHandle, ModelRc, VecModel};
 
@@ -426,6 +427,13 @@ fn setup_privacy(ui: &AppWindow, ctx: &Rc<AppCtx>, state: &Rc<State>) {
     });
 
     let (weak, c) = (ui.as_weak(), ctx.clone());
+    data.on_import_json(move || {
+        if let Some(ui) = weak.upgrade() {
+            start_import(&ui, &c);
+        }
+    });
+
+    let (weak, c) = (ui.as_weak(), ctx.clone());
     data.on_delete_all(move || {
         if let Some(ui) = weak.upgrade() {
             start_delete(&ui, &c);
@@ -543,6 +551,103 @@ fn export_to(db_path: &Path, dir: &Path, json: bool, now: i64) -> Result<(), Str
         echo_core::export::export_csv(db.conn(), dir).map(|_| ())
     };
     result.map_err(|e| e.to_string())
+}
+
+/// 选 `echo-export.json` → 后台线程里「daemon 暂停 → 合并导入 → 恢复原来的暂停状态」→ 回到界面线程显示结果。
+fn start_import(ui: &AppWindow, ctx: &Rc<AppCtx>) {
+    let data = ui.global::<SettingsData>();
+    if data.get_importing() || data.get_exporting() || data.get_deleting() {
+        return;
+    }
+    let Some(path) = crate::file_dialog::choose_json(crate::window::hwnd()) else {
+        return;
+    };
+    data.set_importing(true);
+    data.set_import_failed(false);
+    data.set_import_message("正在导入…".into());
+    let weak = ui.as_weak();
+    ctx.pipe.enqueue(move |pipe| {
+        let result = import_from_file(pipe, &path);
+        let _ = slint::invoke_from_event_loop(move || {
+            let Some(ui) = weak.upgrade() else { return };
+            let data = ui.global::<SettingsData>();
+            data.set_importing(false);
+            match result {
+                Ok(summary) => {
+                    data.set_import_failed(false);
+                    data.set_import_message(import_message(&summary).into());
+                }
+                Err(e) => {
+                    echo_core::log_error!("导出 JSON 导入失败：{e}");
+                    data.set_import_failed(true);
+                    data.set_import_message(format!("导入失败：{e}").into());
+                }
+            }
+        });
+    });
+}
+
+fn import_message(summary: &ImportSummary) -> String {
+    let total = summary.apps_added
+        + summary.apps_matched
+        + summary.focus_spans
+        + summary.presence_spans
+        + summary.input_minutes
+        + summary.key_hours
+        + summary.shortcuts
+        + summary.sys_events
+        + summary.achievements
+        + summary.rituals
+        + summary.notifications;
+    if total == 0 {
+        return "文件里没有可合并的数据".into();
+    }
+    format!(
+        "已合并导入：应用 +{}（匹配 {}），屏幕区间 {} 条，键鼠 {} 条，按键小时 {} 条，快捷键 {} 条，通知 {} 条",
+        summary.apps_added,
+        summary.apps_matched,
+        summary.focus_spans,
+        summary.input_minutes,
+        summary.key_hours,
+        summary.shortcuts,
+        summary.notifications
+    )
+}
+
+fn import_from_file(pipe: &str, path: &Path) -> Result<ImportSummary, String> {
+    let text = std::fs::read_to_string(path).map_err(|e| format!("读取文件失败：{e}"))?;
+    let send = |req: Request| {
+        if let Err(e) = request(pipe, &req, DEFAULT_TIMEOUT) {
+            echo_core::log_warn!("通知 daemon 失败（{req:?}）：{e}");
+        }
+    };
+    // None：daemon 没运行；Some(x)：原来的暂停状态。先暂停（会先把内存数据落盘），导入后再恢复。
+    let before = match request(pipe, &Request::Status, DEFAULT_TIMEOUT) {
+        Ok(Response::Status(s)) => Some(s.paused_until),
+        _ => None,
+    };
+    if before.is_some() {
+        send(Request::Pause {
+            duration: PauseFor::Minutes(10),
+        });
+    }
+    let result = (|| {
+        let db_path = echo_core::paths::db_path().map_err(|e| e.to_string())?;
+        let db = Db::open(&db_path).map_err(|e| e.to_string())?;
+        echo_core::import::import_json_str(db.conn(), &text).map_err(|e| e.to_string())
+    })();
+    match before {
+        Some(None) => send(Request::Resume),
+        Some(Some(until)) => {
+            // 原来就在暂停：按剩余时间重新暂停
+            let left = (until - now_unix()).max(60);
+            send(Request::Pause {
+                duration: PauseFor::Minutes(((left + 59) / 60) as u32),
+            });
+        }
+        None => {}
+    }
+    result
 }
 
 /// 删除全部数据：后台线程里「daemon 暂停 → 删除 → 恢复原来的状态」。

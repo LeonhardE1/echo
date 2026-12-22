@@ -59,6 +59,11 @@ export global SettingsData {
     in property <bool> export-done;
     callback export(json: bool);
     callback open-export-dir();
+    // ---- 合并导入 echo-export.json
+    in property <bool> importing;
+    in property <string> import-message;
+    in property <bool> import-failed;
+    callback import-json();
     in-out property <bool> confirm-delete;
     in property <bool> deleting;
     in property <string> delete-message;
@@ -378,6 +383,19 @@ export component SettingsPage {
                                 icon: Icons.download;
                                 enabled: !SettingsData.exporting;
                                 clicked => { SettingsData.export(true); }
+                            }
+                        }
+                        Divider { }
+                        SettingRow {
+                            title: "合并导入";
+                            description: SettingsData.import-message != "" ? SettingsData.import-message
+                                : "选择 Echo 导出的 echo-export.json 并入当前数据，不覆盖现有记录，可重复导入";
+                            description-danger: SettingsData.import-failed;
+                            Button {
+                                text: SettingsData.importing ? "正在导入…" : "选择 JSON 文件";
+                                icon: Icons.file-text;
+                                enabled: !SettingsData.importing && !SettingsData.exporting && !SettingsData.deleting;
+                                clicked => { SettingsData.import-json(); }
                             }
                         }
                         Divider { }
