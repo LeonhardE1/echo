@@ -71,15 +71,9 @@ pub enum Target {
     Unknown,
 }
 
-/// 窗口所属进程；取不到时返回 0。
-pub fn window_pid(hwnd: HWND) -> u32 {
+pub fn resolve(hwnd: HWND, own_pid: u32) -> Target {
     let mut pid = 0u32;
     unsafe { GetWindowThreadProcessId(hwnd, &mut pid) };
-    pid
-}
-
-pub fn resolve(hwnd: HWND, own_pid: u32) -> Target {
-    let pid = window_pid(hwnd);
     if pid == 0 {
         return Target::Unknown;
     }

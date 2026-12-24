@@ -66,28 +66,18 @@ impl Daemon {
         self.last_fg = hwnd;
         if hwnd.is_null() {
             self.stop_uwp_retry();
-            self.fg_unresolved = false;
             self.rec.set_foreground(None, now);
             return;
         }
         match foreground::resolve(hwnd, self.own_pid) {
-            Target::Own => {
-                self.fg_unresolved = false;
-            }
+            Target::Own => {}
             Target::App(path, pid) => {
                 self.stop_uwp_retry();
                 if self.set_app_path(&path, now) {
-                    if self.fg_unresolved {
-                        echo_core::log_info!("前台窗口已恢复识别：{}", file_name(&path));
-                        self.fg_unresolved = false;
-                    }
                     self.media_source = Some(crate::idle::Source::new(pid, file_name(&path)));
-                } else {
-                    self.fg_unresolved = false;
                 }
             }
             Target::PendingUwp(host) => {
-                self.fg_unresolved = false;
                 if self.uwp_retries < UWP_MAX_RETRIES {
                     self.uwp_retries += 1;
                     self.rec.set_foreground(None, now);
@@ -99,14 +89,6 @@ impl Daemon {
             }
             Target::Unknown => {
                 self.stop_uwp_retry();
-                if !self.fg_unresolved {
-                    let pid = foreground::window_pid(hwnd);
-                    echo_core::log_warn!(
-                        "前台窗口无法识别（hwnd={:#x}, pid={pid}），进程路径查询失败，将每 5 秒重试",
-                        hwnd as usize
-                    );
-                }
-                self.fg_unresolved = true;
                 self.rec.set_foreground(None, now);
             }
         }
@@ -127,30 +109,7 @@ impl Daemon {
         }
     }
 
-    /// 全量进程表兜底只拿得到 exe 文件名（没有目录）。优先复用内存或数据库里同名的已登记
-    /// 应用完整路径，避免因解析降级多出一条没有图标的重复记录；找不到再用文件名登记。
-    fn normalize_bare_path(&self, path: &str) -> String {
-        if path.contains(['\\', '/']) {
-            return path.to_string();
-        }
-        if let Some((full, _)) = self
-            .apps
-            .iter()
-            .find(|(k, _)| file_name(k).eq_ignore_ascii_case(path))
-        {
-            return full.clone();
-        }
-        if let Ok(apps) = self.db.apps()
-            && let Some(app) = apps.iter().find(|a| a.exe_name.eq_ignore_ascii_case(path))
-        {
-            return app.exe_path.clone();
-        }
-        path.to_string()
-    }
-
     fn set_app_path(&mut self, path: &str, now: i64) -> bool {
-        let full = self.normalize_bare_path(path);
-        let path = full.as_str();
         let name = file_name(path);
         // 锁屏界面不算使用某个应用
         if self.config.record.is_excluded(name) || name.eq_ignore_ascii_case("LockApp.exe") {
