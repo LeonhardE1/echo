@@ -1,22 +1,24 @@
 //! 数据合并导入：把 `echo-export.json` 里的记录并入当前数据库，保留已有数据。
 //!
 //! 合并口径（面向换机、数据丢失后回填，重复导入同一文件应保持幂等）：
-//! - 应用按 `exe_path`（大小写不敏感）匹配；不存在则新建（无图标、不继承导出里的排除标记），
-//!   已存在则保留本机图标和排除状态，只补空的 `display_name`、取更早的 `first_seen`；
-//! - `focus_span` / `presence_span` 按应用（或状态）做区间并集：重复导入不会翻倍，
-//!   导出里的完整区间还能补上当前库里被截断的部分；
+//! - 应用按路径匹配，保留本机图标，应用本机过滤规则。
+//! - 时间段保留本机历史，优先导入前台和活跃记录，最后回填离开时间。
 //! - `input_minute` / `key_hour` / `shortcut_day` 按主键逐列取较大值：重复导入幂等，
 //!   也能补回丢失或残缺的计数（跨设备同一分钟的计数不会相加）；
 //! - `achievement` 取较大进度和最早解锁时间，`ritual_log` 按主键去重；
 //! - `sys_event` / `notification_log` 按完整行去重；
-//! - `meta` 不合并：当前安装的版本、安装日期、欢迎标记、成就游标和暂停状态都保持原样。
+//! - `meta` 不合并：当前安装的版本、安装日期、欢迎标记和暂停状态都保持原样。
 
-use std::collections::{HashMap, HashSet};
+use crate::config::Record;
+use crate::notifications::KEEP_ROWS;
+use serde::Deserialize;
+use std::collections::{BTreeMap, HashMap, HashSet};
 use std::error::Error as StdError;
 use std::fmt;
+use std::io::{self, Read};
+use std::path::{Path, PathBuf};
 
-use rusqlite::{Connection, OptionalExtension, Transaction, params};
-use serde_json::{Map, Value};
+use rusqlite::{Connection, Transaction, TransactionBehavior, params};
 
 use crate::db::DbError;
 use crate::model::AppId;
@@ -24,6 +26,7 @@ use crate::model::AppId;
 #[derive(Debug)]
 pub enum ImportError {
     Json(serde_json::Error),
+    Io(io::Error),
     Db(DbError),
     /// 文件结构或字段不符合 Echo 导出格式
     Format(String),
@@ -32,7 +35,13 @@ pub enum ImportError {
 impl fmt::Display for ImportError {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
-            ImportError::Json(e) => write!(f, "不是有效的 JSON：{e}"),
+            ImportError::Json(e) => write!(
+                f,
+                "Echo JSON 结构或字段无效（第 {} 行，第 {} 列）",
+                e.line(),
+                e.column()
+            ),
+            ImportError::Io(e) => write!(f, "读取文件或备份数据库失败：{e}"),
             ImportError::Db(e) => write!(f, "{e}"),
             ImportError::Format(msg) => write!(f, "{msg}"),
         }
@@ -43,6 +52,7 @@ impl StdError for ImportError {
     fn source(&self) -> Option<&(dyn StdError + 'static)> {
         match self {
             ImportError::Json(e) => Some(e),
+            ImportError::Io(e) => Some(e),
             ImportError::Db(e) => Some(e),
             ImportError::Format(_) => None,
         }
@@ -70,6 +80,10 @@ impl From<rusqlite::Error> for ImportError {
 /// 合并导入的结果计数，用来在界面上给用户一个交代。
 #[derive(Debug, Default, Clone, PartialEq, Eq)]
 pub struct ImportSummary {
+    pub added: usize,
+    pub merged: usize,
+    pub skipped: usize,
+    pub backup_path: PathBuf,
     pub apps_added: usize,
     /// 命中了本机已有应用（按 exe_path 匹配）的条数
     pub apps_matched: usize,
@@ -84,150 +98,81 @@ pub struct ImportSummary {
     pub notifications: usize,
 }
 
-/// 解析 JSON 文本并合并进 `conn`。整次导入在一个事务里完成，失败时数据库不变。
-pub fn import_json_str(conn: &Connection, text: &str) -> Result<ImportSummary, ImportError> {
-    let root: Value = serde_json::from_str(text)?;
-    import_json(conn, &root)
-}
-
-/// 把 Echo 导出的 JSON 对象合并进 `conn`（见模块文档的合并口径）。
-pub fn import_json(conn: &Connection, root: &Value) -> Result<ImportSummary, ImportError> {
-    if root.get("app").and_then(Value::as_str) != Some("Echo") {
-        return Err(ImportError::Format(
-            "不是 Echo 导出的 JSON（缺少 app: Echo）".into(),
-        ));
-    }
-    let tables = root
-        .get("tables")
-        .and_then(Value::as_object)
-        .ok_or_else(|| ImportError::Format("文件缺少 tables 对象".into()))?;
-    let app_values = tables
-        .get("app")
-        .and_then(Value::as_array)
-        .ok_or_else(|| ImportError::Format("文件缺少应用列表（tables.app）".into()))?;
-
-    let apps = parse_apps(app_values)?;
-    let focus_rows = parse_focus(table(tables, "focus_span")?)?;
-    let presence_rows = parse_presence(table(tables, "presence_span")?)?;
-    let input_rows = parse_input(table(tables, "input_minute")?)?;
-    let key_rows = parse_key_hours(table(tables, "key_hour")?)?;
-    let shortcut_rows = parse_shortcuts(table(tables, "shortcut_day")?)?;
-    let event_rows = parse_sys_events(table(tables, "sys_event")?)?;
-    let achievement_rows = parse_achievements(table(tables, "achievement")?)?;
-    let ritual_rows = parse_rituals(table(tables, "ritual_log")?)?;
-    let notification_rows = parse_notifications(table(tables, "notification_log")?)?;
-
-    let tx = conn.unchecked_transaction()?;
-    let mut summary = ImportSummary::default();
-    let app_map = merge_apps(&tx, &apps, &mut summary)?;
-
-    merge_focus(&tx, &app_map, &focus_rows)?;
-    summary.focus_spans = focus_rows.len();
-    merge_presence(&tx, &presence_rows)?;
-    summary.presence_spans = presence_rows.len();
-    merge_input(&tx, &app_map, &input_rows)?;
-    summary.input_minutes = input_rows.len();
-    merge_key_hours(&tx, &key_rows)?;
-    summary.key_hours = key_rows.len();
-    merge_shortcuts(&tx, &shortcut_rows)?;
-    summary.shortcuts = shortcut_rows.len();
-    merge_sys_events(&tx, &event_rows)?;
-    summary.sys_events = event_rows.len();
-    merge_achievements(&tx, &achievement_rows)?;
-    summary.achievements = achievement_rows.len();
-    merge_rituals(&tx, &ritual_rows)?;
-    summary.rituals = ritual_rows.len();
-    merge_notifications(&tx, &notification_rows)?;
-    summary.notifications = notification_rows.len();
-
-    tx.commit()?;
-    Ok(summary)
-}
-
-fn table<'a>(tables: &'a Map<String, Value>, name: &str) -> Result<&'a [Value], ImportError> {
-    match tables.get(name) {
-        None => Ok(&[]),
-        Some(Value::Array(rows)) => Ok(rows),
-        Some(_) => Err(ImportError::Format(format!(
-            "tables.{name} 不是数组，文件可能已损坏"
-        ))),
+impl From<io::Error> for ImportError {
+    fn from(e: io::Error) -> Self {
+        Self::Io(e)
     }
 }
 
-fn obj<'a>(
-    rows: &'a [Value],
-    table: &str,
-    index: usize,
-) -> Result<&'a Map<String, Value>, ImportError> {
-    rows[index]
-        .as_object()
-        .ok_or_else(|| ImportError::Format(format!("{table} 第 {} 行不是对象", index + 1)))
+const LIMIT: u64 = 64 * 1024 * 1024;
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct Export {
+    app: String,
+    exported_at: i64,
+    tables: Tables,
 }
 
-fn int(o: &Map<String, Value>, table: &str, row: usize, col: &str) -> Result<i64, ImportError> {
-    o.get(col)
-        .and_then(Value::as_i64)
-        .ok_or_else(|| ImportError::Format(format!("{table} 第 {} 行缺少整数列 {col}", row + 1)))
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct Tables {
+    app: Vec<AppRow>,
+    focus_span: Vec<FocusRow>,
+    presence_span: Vec<PresenceRow>,
+    input_minute: Vec<InputRow>,
+    key_hour: Vec<KeyHourRow>,
+    shortcut_day: Vec<ShortcutRow>,
+    sys_event: Vec<SysEventRow>,
+    achievement: Vec<AchievementRow>,
+    ritual_log: Vec<RitualRow>,
+    notification_log: Vec<NotificationRow>,
+    meta: Vec<MetaRow>,
 }
 
-fn opt_int(
-    o: &Map<String, Value>,
-    table: &str,
-    row: usize,
-    col: &str,
-) -> Result<Option<i64>, ImportError> {
-    match o.get(col) {
-        None | Some(Value::Null) => Ok(None),
-        Some(v) => v.as_i64().map(Some).ok_or_else(|| {
-            ImportError::Format(format!("{table} 第 {} 行的 {col} 不是整数", row + 1))
-        }),
-    }
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct MetaRow {
+    key: String,
+    value: String,
 }
 
-fn text(o: &Map<String, Value>, table: &str, row: usize, col: &str) -> Result<String, ImportError> {
-    o.get(col)
-        .and_then(Value::as_str)
-        .map(str::to_string)
-        .ok_or_else(|| ImportError::Format(format!("{table} 第 {} 行缺少文本列 {col}", row + 1)))
-}
-
-fn opt_text(
-    o: &Map<String, Value>,
-    table: &str,
-    row: usize,
-    col: &str,
-) -> Result<Option<String>, ImportError> {
-    match o.get(col) {
-        None | Some(Value::Null) => Ok(None),
-        Some(Value::String(s)) => Ok(Some(s.clone())),
-        Some(_) => Err(ImportError::Format(format!(
-            "{table} 第 {} 行的 {col} 不是文本",
-            row + 1
-        ))),
-    }
-}
-
+pub struct PreparedImport(Tables);
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
 struct AppRow {
     id: i64,
     exe_path: String,
     exe_name: String,
     display_name: Option<String>,
     first_seen: i64,
+    excluded: i64,
 }
 
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
 struct FocusRow {
     app_id: i64,
+    #[serde(rename = "start_ts")]
     start: i64,
+    #[serde(rename = "end_ts")]
     end: i64,
 }
 
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
 struct PresenceRow {
+    #[serde(rename = "start_ts")]
     start: i64,
+    #[serde(rename = "end_ts")]
     end: i64,
     state: i64,
 }
 
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
 struct InputRow {
+    #[serde(rename = "minute_ts")]
     minute: i64,
     app_id: i64,
     keys: i64,
@@ -238,29 +183,40 @@ struct InputRow {
     mouse_mm: i64,
 }
 
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
 struct KeyHourRow {
+    #[serde(rename = "hour_ts")]
     hour: i64,
     vk: i64,
     count: i64,
 }
 
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
 struct ShortcutRow {
     day: String,
     combo: String,
     count: i64,
 }
 
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
 struct AchievementRow {
     id: String,
     progress: Option<i64>,
     unlocked_at: Option<i64>,
 }
 
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
 struct SysEventRow {
     ts: i64,
     kind: i64,
 }
 
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
 struct NotificationRow {
     ts: i64,
     kind: String,
@@ -268,301 +224,403 @@ struct NotificationRow {
     body: String,
 }
 
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
 struct RitualRow {
     day: String,
     kind: String,
 }
 
-fn parse_apps(rows: &[Value]) -> Result<Vec<AppRow>, ImportError> {
-    let mut out = Vec::with_capacity(rows.len());
-    let mut ids = HashSet::new();
-    for i in 0..rows.len() {
-        let o = obj(rows, "app", i)?;
-        let id = int(o, "app", i, "id")?;
-        if !ids.insert(id) {
-            return Err(ImportError::Format(format!("app 表里应用 id {id} 重复")));
+fn check(valid: bool, msg: &str) -> Result<(), ImportError> {
+    if valid {
+        Ok(())
+    } else {
+        Err(ImportError::Format(msg.into()))
+    }
+}
+
+/// 暂停后台之前读完并验证，不再重新打开用户选择的路径。
+pub fn read_export(path: &Path) -> Result<PreparedImport, ImportError> {
+    let file = std::fs::File::open(path)?;
+    let meta = file.metadata()?;
+    check(
+        meta.is_file() && meta.len() <= LIMIT,
+        "请选择不超过 64 MiB 的 Echo 导出文件",
+    )?;
+    let mut reader = io::BufReader::new(file.take(LIMIT + 1));
+    let export: Export = serde_json::from_reader(&mut reader)?;
+    check(reader.get_ref().limit() > 0, "文件超出 64 MiB 限制")?;
+    export.validate()
+}
+
+fn path_key(path: &str) -> String {
+    // Windows 路径采用逐字符大写，不把 ß 一类字符展开成多个字符。
+    path.replace('/', "\\")
+        .chars()
+        .map(|c| {
+            let mut upper = c.to_uppercase();
+            let first = upper.next().unwrap_or(c);
+            if upper.next().is_none() { first } else { c }
+        })
+        .collect()
+}
+
+impl Export {
+    fn validate(self) -> Result<PreparedImport, ImportError> {
+        let t = self.tables;
+        let now = time::OffsetDateTime::now_utc();
+        let tomorrow = now.date().next_day().unwrap_or(time::Date::MAX);
+        let ts = |v: i64| (0..=now.unix_timestamp()).contains(&v);
+        let count = |n: i64| (0..=i64::from(i32::MAX)).contains(&n);
+        let text = |s: &str| s.len() <= 4096 && !s.contains('\0');
+        let label = |s: &str| text(s) && !s.trim().is_empty() && !s.chars().any(char::is_control);
+        let day = |s: &str| {
+            s.len() == 10
+                && crate::daytime::parse_day_key(s).is_some_and(|d| {
+                    d.year() >= 1970 && d <= tomorrow && crate::daytime::day_key(d) == s
+                })
+        };
+        check(
+            self.app == "Echo" && ts(self.exported_at),
+            "文件来源或导出时间无效",
+        )?;
+        let mut versions = t.meta.iter().filter(|r| r.key == "schema_version");
+        check(
+            versions.next().and_then(|r| r.value.parse::<i64>().ok())
+                == Some(crate::db::SCHEMA_VERSION)
+                && versions.next().is_none(),
+            "缺少数据库版本或版本不兼容",
+        )?;
+        let mut ids = HashSet::new();
+        for r in &t.app {
+            check(
+                r.id > 0
+                    && ids.insert(r.id)
+                    && ts(r.first_seen)
+                    && matches!(r.excluded, 0 | 1)
+                    && r.exe_path.len() <= 131072
+                    && !r.exe_path.chars().any(char::is_control)
+                    && label(&r.exe_name)
+                    && r.exe_path
+                        .rsplit(['\\', '/'])
+                        .next()
+                        .is_some_and(|name| path_key(name) == path_key(&r.exe_name))
+                    && r.display_name.as_deref().is_none_or(text),
+                "应用编号、路径或名称无效",
+            )?;
         }
-        let exe_path = text(o, "app", i, "exe_path")?;
-        if exe_path.trim().is_empty() {
-            return Err(ImportError::Format(format!(
-                "app 第 {} 行的 exe_path 为空",
-                i + 1
-            )));
+        check(
+            t.focus_span
+                .iter()
+                .all(|r| ids.contains(&r.app_id) && ts(r.start) && ts(r.end) && r.end > r.start),
+            "前台区间或应用引用无效",
+        )?;
+        check(
+            t.presence_span
+                .iter()
+                .all(|r| matches!(r.state, 0 | 1) && ts(r.start) && ts(r.end) && r.end > r.start),
+            "在场状态或时间无效",
+        )?;
+        check(
+            t.input_minute.iter().all(|r| {
+                ids.contains(&r.app_id)
+                    && ts(r.minute)
+                    && r.minute % 60 == 0
+                    && [r.keys, r.lclick, r.rclick, r.mclick, r.scroll, r.mouse_mm]
+                        .into_iter()
+                        .all(count)
+            }),
+            "分钟输入时间、应用引用或计数无效",
+        )?;
+        check(
+            t.key_hour.iter().all(|r| {
+                ts(r.hour) && r.hour % 60 == 0 && (1..=254).contains(&r.vk) && count(r.count)
+            }),
+            "按键时间、键码或计数无效",
+        )?;
+        check(
+            t.shortcut_day
+                .iter()
+                .all(|r| day(&r.day) && label(&r.combo) && r.combo.len() <= 128 && count(r.count)),
+            "快捷键记录无效",
+        )?;
+        check(
+            t.sys_event
+                .iter()
+                .all(|r| ts(r.ts) && crate::model::SysEventKind::from_i64(r.kind).is_some()),
+            "系统事件无效",
+        )?;
+        check(
+            t.achievement.iter().all(|r| {
+                label(&r.id) && r.progress.is_none_or(count) && r.unlocked_at.is_none_or(ts)
+            }),
+            "成就记录无效",
+        )?;
+        check(
+            t.ritual_log.iter().all(|r| day(&r.day) && label(&r.kind)),
+            "仪式记录无效",
+        )?;
+        check(
+            t.notification_log.len() <= KEEP_ROWS as usize
+                && t.notification_log
+                    .iter()
+                    .all(|r| ts(r.ts) && label(&r.kind) && text(&r.title) && text(&r.body)),
+            "通知记录无效",
+        )?;
+        Ok(PreparedImport(t))
+    }
+}
+
+fn data_version(conn: &Connection) -> rusqlite::Result<i64> {
+    conn.query_row("PRAGMA data_version", [], |r| r.get(0))
+}
+
+impl PreparedImport {
+    /// 调用方持有后台维护锁。备份包含 WAL 中已提交的数据，不覆盖旧备份。
+    pub fn apply(
+        self,
+        conn: &Connection,
+        record: &Record,
+        backup_dir: &Path,
+    ) -> Result<ImportSummary, ImportError> {
+        std::fs::create_dir_all(backup_dir)?;
+        let path = backup_dir.join(format!(
+            "echo-before-import-{}.db",
+            time::OffsetDateTime::now_utc().unix_timestamp_nanos()
+        ));
+        let version = data_version(conn)?;
+        let dest = path
+            .to_str()
+            .ok_or_else(|| ImportError::Format("备份目录无效".into()))?;
+        drop(std::fs::File::create_new(&path)?);
+        if let Err(e) = conn.execute("VACUUM INTO ?1", [dest]) {
+            let _ = std::fs::remove_file(&path);
+            return Err(e.into());
         }
-        let exe_name = text(o, "app", i, "exe_name")?;
-        let display_name = opt_text(o, "app", i, "display_name")?;
-        let first_seen = int(o, "app", i, "first_seen")?;
-        out.push(AppRow {
-            id,
-            exe_path,
-            exe_name,
-            display_name,
-            first_seen,
-        });
+        std::fs::OpenOptions::new()
+            .write(true)
+            .open(&path)?
+            .sync_all()?;
+        let tx = Transaction::new_unchecked(conn, TransactionBehavior::Immediate)?;
+        check(
+            version == data_version(&tx)?,
+            "备份期间数据库已变化，请重试",
+        )?;
+        let mut summary = self.merge(&tx, record)?;
+        tx.commit()?;
+        summary.backup_path = path;
+        Ok(summary)
     }
-    Ok(out)
-}
 
-fn parse_focus(rows: &[Value]) -> Result<Vec<FocusRow>, ImportError> {
-    let mut out = Vec::with_capacity(rows.len());
-    for i in 0..rows.len() {
-        let o = obj(rows, "focus_span", i)?;
-        let start = int(o, "focus_span", i, "start_ts")?;
-        let end = int(o, "focus_span", i, "end_ts")?;
-        if end <= start {
-            return Err(ImportError::Format(format!(
-                "focus_span 第 {} 行的区间无效（end_ts <= start_ts）",
-                i + 1
-            )));
+    fn merge(self, tx: &Transaction, record: &Record) -> Result<ImportSummary, ImportError> {
+        let t = self.0;
+        let mut s = ImportSummary::default();
+        let map = merge_apps(tx, &t.app, record, &mut s)?;
+        merge_spans(tx, &map, &t.focus_span, &t.presence_span, &mut s)?;
+        s.input_minutes = s.track(tx, "input_minute", t.input_minute.len(), || {
+            merge_input(tx, &map, &t.input_minute)
+        })?;
+        s.key_hours = s.track(tx, "key_hour", t.key_hour.len(), || {
+            merge_key_hours(tx, &t.key_hour)
+        })?;
+        s.shortcuts = s.track(tx, "shortcut_day", t.shortcut_day.len(), || {
+            merge_shortcuts(tx, &t.shortcut_day)
+        })?;
+        s.sys_events = s.track(tx, "sys_event", t.sys_event.len(), || {
+            merge_sys_events(tx, &t.sys_event)
+        })?;
+        s.achievements = s.track(tx, "achievement", t.achievement.len(), || {
+            merge_achievements(tx, &t.achievement)
+        })?;
+        s.rituals = s.track(tx, "ritual_log", t.ritual_log.len(), || {
+            merge_rituals(tx, &t.ritual_log)
+        })?;
+
+        s.notifications = merge_notifications(tx, &t.notification_log)?;
+        s.added += s.notifications;
+        s.skipped += t.notification_log.len() - s.notifications;
+        if s.input_minutes + s.focus_spans + s.sys_events > 0 {
+            // 下一次评估从头统计。保留本机待庆祝队列、安装日期及其他 meta。
+            tx.execute(
+                "DELETE FROM meta WHERE key=?1",
+                [crate::achievements::META_STATE],
+            )?;
         }
-        out.push(FocusRow {
-            app_id: int(o, "focus_span", i, "app_id")?,
-            start,
-            end,
-        });
+        Ok(s)
     }
-    Ok(out)
 }
 
-fn parse_presence(rows: &[Value]) -> Result<Vec<PresenceRow>, ImportError> {
-    let mut out = Vec::with_capacity(rows.len());
-    for i in 0..rows.len() {
-        let o = obj(rows, "presence_span", i)?;
-        let start = int(o, "presence_span", i, "start_ts")?;
-        let end = int(o, "presence_span", i, "end_ts")?;
-        if end <= start {
-            return Err(ImportError::Format(format!(
-                "presence_span 第 {} 行的区间无效（end_ts <= start_ts）",
-                i + 1
-            )));
+impl ImportSummary {
+    // 仅用于不删行的 UPSERT。WHERE 跳过未变化行，行数差就是新增数。
+    fn track(
+        &mut self,
+        tx: &Transaction,
+        table: &str,
+        n: usize,
+        merge: impl FnOnce() -> Result<(), ImportError>,
+    ) -> Result<usize, ImportError> {
+        if n == 0 {
+            return Ok(0);
         }
-        let state = int(o, "presence_span", i, "state")?;
-        if state != 0 && state != 1 {
-            return Err(ImportError::Format(format!(
-                "presence_span 第 {} 行的 state 不是 0 或 1",
-                i + 1
-            )));
-        }
-        out.push(PresenceRow { start, end, state });
+        let size = || {
+            tx.query_row(&format!("SELECT COUNT(*) FROM {table}"), [], |r| {
+                r.get::<_, i64>(0)
+            })
+        };
+        let before = size()?;
+        let changes = tx.total_changes();
+        merge()?;
+        let changed = (tx.total_changes() - changes) as usize;
+        let added = (size()? - before) as usize;
+        check(added <= changed && changed <= n, "导入计数异常")?;
+        self.added += added;
+        self.merged += changed - added;
+        self.skipped += n - changed;
+        Ok(changed)
     }
-    Ok(out)
-}
-
-fn parse_input(rows: &[Value]) -> Result<Vec<InputRow>, ImportError> {
-    let mut out = Vec::with_capacity(rows.len());
-    for i in 0..rows.len() {
-        let o = obj(rows, "input_minute", i)?;
-        out.push(InputRow {
-            minute: int(o, "input_minute", i, "minute_ts")?,
-            app_id: int(o, "input_minute", i, "app_id")?,
-            keys: int(o, "input_minute", i, "keys")?,
-            lclick: int(o, "input_minute", i, "lclick")?,
-            rclick: int(o, "input_minute", i, "rclick")?,
-            mclick: int(o, "input_minute", i, "mclick")?,
-            scroll: int(o, "input_minute", i, "scroll")?,
-            mouse_mm: int(o, "input_minute", i, "mouse_mm")?,
-        });
-    }
-    Ok(out)
-}
-
-fn parse_key_hours(rows: &[Value]) -> Result<Vec<KeyHourRow>, ImportError> {
-    let mut out = Vec::with_capacity(rows.len());
-    for i in 0..rows.len() {
-        let o = obj(rows, "key_hour", i)?;
-        out.push(KeyHourRow {
-            hour: int(o, "key_hour", i, "hour_ts")?,
-            vk: int(o, "key_hour", i, "vk")?,
-            count: int(o, "key_hour", i, "count")?,
-        });
-    }
-    Ok(out)
-}
-
-fn parse_shortcuts(rows: &[Value]) -> Result<Vec<ShortcutRow>, ImportError> {
-    let mut out = Vec::with_capacity(rows.len());
-    for i in 0..rows.len() {
-        let o = obj(rows, "shortcut_day", i)?;
-        out.push(ShortcutRow {
-            day: text(o, "shortcut_day", i, "day")?,
-            combo: text(o, "shortcut_day", i, "combo")?,
-            count: int(o, "shortcut_day", i, "count")?,
-        });
-    }
-    Ok(out)
-}
-
-fn parse_sys_events(rows: &[Value]) -> Result<Vec<SysEventRow>, ImportError> {
-    let mut out = Vec::with_capacity(rows.len());
-    for i in 0..rows.len() {
-        let o = obj(rows, "sys_event", i)?;
-        out.push(SysEventRow {
-            ts: int(o, "sys_event", i, "ts")?,
-            kind: int(o, "sys_event", i, "kind")?,
-        });
-    }
-    Ok(out)
-}
-
-fn parse_achievements(rows: &[Value]) -> Result<Vec<AchievementRow>, ImportError> {
-    let mut out = Vec::with_capacity(rows.len());
-    for i in 0..rows.len() {
-        let o = obj(rows, "achievement", i)?;
-        out.push(AchievementRow {
-            id: text(o, "achievement", i, "id")?,
-            progress: opt_int(o, "achievement", i, "progress")?,
-            unlocked_at: opt_int(o, "achievement", i, "unlocked_at")?,
-        });
-    }
-    Ok(out)
-}
-
-fn parse_rituals(rows: &[Value]) -> Result<Vec<RitualRow>, ImportError> {
-    let mut out = Vec::with_capacity(rows.len());
-    for i in 0..rows.len() {
-        let o = obj(rows, "ritual_log", i)?;
-        out.push(RitualRow {
-            day: text(o, "ritual_log", i, "day")?,
-            kind: text(o, "ritual_log", i, "kind")?,
-        });
-    }
-    Ok(out)
-}
-
-fn parse_notifications(rows: &[Value]) -> Result<Vec<NotificationRow>, ImportError> {
-    let mut out = Vec::with_capacity(rows.len());
-    for i in 0..rows.len() {
-        let o = obj(rows, "notification_log", i)?;
-        out.push(NotificationRow {
-            ts: int(o, "notification_log", i, "ts")?,
-            kind: text(o, "notification_log", i, "kind")?,
-            title: text(o, "notification_log", i, "title")?,
-            body: text(o, "notification_log", i, "body")?,
-        });
-    }
-    Ok(out)
 }
 
 fn merge_apps(
     tx: &Transaction,
     rows: &[AppRow],
-    summary: &mut ImportSummary,
+    record: &Record,
+    s: &mut ImportSummary,
 ) -> Result<HashMap<i64, AppId>, ImportError> {
-    let mut map = HashMap::with_capacity(rows.len());
+    let mut map = HashMap::new();
+    let mut existing = HashMap::new();
+    let mut apps = tx.prepare("SELECT id,exe_path FROM app ORDER BY id")?;
+    for row in apps.query_map([], |r| Ok((r.get::<_, AppId>(0)?, r.get::<_, String>(1)?)))? {
+        let (id, path) = row?;
+        existing.entry(path_key(&path)).or_insert(id);
+    }
     for row in rows {
-        let existing: Option<(AppId, Option<String>, i64)> = tx
-            .query_row(
-                "SELECT id, display_name, first_seen FROM app WHERE exe_path = ?1",
-                [&row.exe_path],
-                |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
-            )
-            .optional()?;
-        let id = match existing {
-            Some((id, display_name, _)) => {
-                // 图标和 excluded 归本机所有，不被导出覆盖；只补空显示名、保留更早的首次出现时间。
-                tx.execute(
-                    "UPDATE app SET display_name = COALESCE(display_name, ?2),
-                                    first_seen = CASE WHEN ?3 < first_seen THEN ?3 ELSE first_seen END
-                     WHERE id = ?1",
-                    params![id, display_name.or(row.display_name.clone()), row.first_seen],
-                )?;
-                summary.apps_matched += 1;
-                id
-            }
-            None => {
-                tx.execute(
-                    "INSERT INTO app(exe_path, exe_name, display_name, icon, excluded, first_seen)
-                     VALUES (?1, ?2, ?3, NULL, 0, ?4)",
-                    params![row.exe_path, row.exe_name, row.display_name, row.first_seen],
-                )?;
-                summary.apps_added += 1;
-                tx.last_insert_rowid()
-            }
+        let key = path_key(&row.exe_path);
+        let excluded = record.is_excluded(&row.exe_name);
+        let id = if let Some(&id) = existing.get(&key) {
+            s.apps_matched += 1;
+            let updated=tx.execute(
+                "UPDATE app SET display_name=COALESCE(display_name, ?2),
+                    first_seen=MIN(first_seen,?3), excluded=MAX(excluded,?4)
+                 WHERE id=?1 AND ((display_name IS NULL AND ?2 IS NOT NULL) OR first_seen>?3 OR excluded<?4)",
+                params![id,row.display_name,row.first_seen,excluded])?;
+            s.merged += updated;
+            s.skipped += 1 - updated;
+            id
+        } else {
+            tx.execute(
+                "INSERT INTO app(exe_path, exe_name, display_name, icon, excluded, first_seen)
+                     VALUES (?1, ?2, ?3, NULL, ?5, ?4)",
+                params![
+                    row.exe_path,
+                    row.exe_name,
+                    row.display_name,
+                    row.first_seen,
+                    excluded
+                ],
+            )?;
+            s.apps_added += 1;
+            s.added += 1;
+            let id = tx.last_insert_rowid();
+            existing.insert(key, id);
+            id
         };
         map.insert(row.id, id);
     }
     Ok(map)
 }
 
-fn map_app(map: &HashMap<i64, AppId>, id: i64) -> Result<AppId, ImportError> {
-    map.get(&id)
-        .copied()
-        .ok_or_else(|| ImportError::Format(format!("数据行引用了不存在的应用 id {id}")))
-}
+// 互不重叠的半开区间。写入后合并相邻段，后续查询可以整段跳过已占用时间。
+#[derive(Default)]
+struct Occupied(BTreeMap<i64, i64>);
 
-/// 把区间按起点排序并合并重叠或首尾相接的部分。
-fn merge_intervals(mut spans: Vec<(i64, i64)>) -> Vec<(i64, i64)> {
-    spans.sort_unstable();
-    let mut out: Vec<(i64, i64)> = Vec::with_capacity(spans.len());
-    for (start, end) in spans {
-        if let Some(last) = out.last_mut()
-            && start <= last.1
+impl Occupied {
+    fn cover(&mut self, mut start: i64, mut end: i64) {
+        if let Some((&a, &b)) = self.0.range(..=start).next_back()
+            && b >= start
         {
-            last.1 = last.1.max(end);
-        } else {
-            out.push((start, end));
+            start = a;
+            end = end.max(b);
         }
+        while let Some((&a, &b)) = self.0.range(start..=end).next() {
+            self.0.remove(&a);
+            end = end.max(b);
+        }
+        self.0.insert(start, end);
     }
-    out
+
+    fn gaps(&self, mut start: i64, end: i64) -> Vec<(i64, i64)> {
+        let mut out = Vec::new();
+        if let Some((_, &b)) = self.0.range(..=start).next_back() {
+            start = start.max(b);
+        }
+        if start >= end {
+            return out;
+        }
+        for (&a, &b) in self.0.range(start..end) {
+            if start < a {
+                out.push((start, a))
+            }
+            start = b;
+        }
+        if start < end {
+            out.push((start, end))
+        }
+        out
+    }
 }
 
-fn load_intervals(tx: &Transaction, sql: &str, key: i64) -> Result<Vec<(i64, i64)>, ImportError> {
-    let mut stmt = tx.prepare(sql)?;
-    let rows = stmt.query_map([key], |r| Ok((r.get(0)?, r.get(1)?)))?;
-    Ok(rows.collect::<rusqlite::Result<Vec<_>>>()?)
-}
-
-fn merge_focus(
+fn merge_spans(
     tx: &Transaction,
     map: &HashMap<i64, AppId>,
-    rows: &[FocusRow],
+    focus: &[FocusRow],
+    presence: &[PresenceRow],
+    s: &mut ImportSummary,
 ) -> Result<(), ImportError> {
-    let mut by_app: HashMap<AppId, Vec<(i64, i64)>> = HashMap::new();
-    for row in rows {
-        let app = map_app(map, row.app_id)?;
-        by_app.entry(app).or_default().push((row.start, row.end));
+    if focus.is_empty() && presence.is_empty() {
+        return Ok(());
     }
-    for (app, mut incoming) in by_app {
-        let mut all = load_intervals(
-            tx,
-            "SELECT start_ts, end_ts FROM focus_span WHERE app_id = ?1",
-            app,
-        )?;
-        all.append(&mut incoming);
-        let merged = merge_intervals(all);
-        tx.execute("DELETE FROM focus_span WHERE app_id = ?1", [app])?;
-        let mut ins =
-            tx.prepare("INSERT INTO focus_span(app_id, start_ts, end_ts) VALUES (?1, ?2, ?3)")?;
-        for (start, end) in merged {
-            ins.execute(params![app, start, end])?;
+    // 前台可与活跃共存。离开不能与其中任意一类重叠。
+    let mut busy = Occupied::default();
+    let mut states = Occupied::default();
+    let mut all = Occupied::default();
+    let mut query=tx.prepare("SELECT start_ts,end_ts,2 FROM focus_span UNION ALL SELECT start_ts,end_ts,state FROM presence_span")?;
+    let mut local = query.query([])?;
+    while let Some(row) = local.next()? {
+        let (a, b, state) = (row.get(0)?, row.get(1)?, row.get::<_, i64>(2)?);
+        if state != 1 {
+            busy.cover(a, b);
+        }
+        if state != 2 {
+            states.cover(a, b);
+        }
+        all.cover(a, b);
+    }
+    let mut ins = tx.prepare("INSERT INTO focus_span(app_id,start_ts,end_ts) VALUES (?1,?2,?3)")?;
+    for row in focus {
+        let gaps = busy.gaps(row.start, row.end);
+        s.focus_spans += usize::from(!gaps.is_empty());
+        for (a, b) in gaps {
+            ins.execute(params![map[&row.app_id], a, b])?;
+            busy.cover(a, b);
+            all.cover(a, b);
         }
     }
-    Ok(())
-}
-
-fn merge_presence(tx: &Transaction, rows: &[PresenceRow]) -> Result<(), ImportError> {
-    let mut by_state: HashMap<i64, Vec<(i64, i64)>> = HashMap::new();
-    for row in rows {
-        by_state
-            .entry(row.state)
-            .or_default()
-            .push((row.start, row.end));
-    }
-    for (state, mut incoming) in by_state {
-        let mut all = load_intervals(
-            tx,
-            "SELECT start_ts, end_ts FROM presence_span WHERE state = ?1",
-            state,
-        )?;
-        all.append(&mut incoming);
-        let merged = merge_intervals(all);
-        tx.execute("DELETE FROM presence_span WHERE state = ?1", [state])?;
-        let mut ins =
-            tx.prepare("INSERT INTO presence_span(start_ts, end_ts, state) VALUES (?1, ?2, ?3)")?;
-        for (start, end) in merged {
-            ins.execute(params![start, end, state])?;
+    let mut ins =
+        tx.prepare("INSERT INTO presence_span(start_ts,end_ts,state) VALUES (?1,?2,?3)")?;
+    for state in [1, 0] {
+        for row in presence.iter().filter(|r| r.state == state) {
+            let occupied = if state == 1 { &states } else { &all };
+            let gaps = occupied.gaps(row.start, row.end);
+            s.presence_spans += usize::from(!gaps.is_empty());
+            for (a, b) in gaps {
+                ins.execute(params![a, b, state])?;
+                states.cover(a, b);
+                all.cover(a, b);
+            }
         }
     }
+    s.added += s.focus_spans + s.presence_spans;
+    s.skipped += focus.len() + presence.len() - s.focus_spans - s.presence_spans;
     Ok(())
 }
 
@@ -580,10 +638,12 @@ fn merge_input(
            rclick = MAX(rclick, excluded.rclick),
            mclick = MAX(mclick, excluded.mclick),
            scroll = MAX(scroll, excluded.scroll),
-           mouse_mm = MAX(mouse_mm, excluded.mouse_mm)",
+           mouse_mm = MAX(mouse_mm, excluded.mouse_mm)
+         WHERE keys<excluded.keys OR lclick<excluded.lclick OR rclick<excluded.rclick OR
+               mclick<excluded.mclick OR scroll<excluded.scroll OR mouse_mm<excluded.mouse_mm",
     )?;
     for row in rows {
-        let app = map_app(map, row.app_id)?;
+        let app = map[&row.app_id];
         stmt.execute(params![
             row.minute,
             app,
@@ -601,7 +661,7 @@ fn merge_input(
 fn merge_key_hours(tx: &Transaction, rows: &[KeyHourRow]) -> Result<(), ImportError> {
     let mut stmt = tx.prepare_cached(
         "INSERT INTO key_hour(hour_ts, vk, count) VALUES (?1, ?2, ?3)
-         ON CONFLICT(hour_ts, vk) DO UPDATE SET count = MAX(count, excluded.count)",
+         ON CONFLICT(hour_ts, vk) DO UPDATE SET count = MAX(count, excluded.count) WHERE count<excluded.count",
     )?;
     for row in rows {
         stmt.execute(params![row.hour, row.vk, row.count])?;
@@ -612,7 +672,7 @@ fn merge_key_hours(tx: &Transaction, rows: &[KeyHourRow]) -> Result<(), ImportEr
 fn merge_shortcuts(tx: &Transaction, rows: &[ShortcutRow]) -> Result<(), ImportError> {
     let mut stmt = tx.prepare_cached(
         "INSERT INTO shortcut_day(day, combo, count) VALUES (?1, ?2, ?3)
-         ON CONFLICT(day, combo) DO UPDATE SET count = MAX(count, excluded.count)",
+         ON CONFLICT(day, combo) DO UPDATE SET count = MAX(count, excluded.count) WHERE count<excluded.count",
     )?;
     for row in rows {
         stmt.execute(params![row.day, row.combo, row.count])?;
@@ -640,7 +700,9 @@ fn merge_achievements(tx: &Transaction, rows: &[AchievementRow]) -> Result<(), I
                            ELSE MAX(progress, excluded.progress) END,
            unlocked_at = CASE WHEN unlocked_at IS NULL THEN excluded.unlocked_at
                               WHEN excluded.unlocked_at IS NULL THEN unlocked_at
-                              ELSE MIN(unlocked_at, excluded.unlocked_at) END",
+                              ELSE MIN(unlocked_at, excluded.unlocked_at) END
+         WHERE (excluded.progress IS NOT NULL AND (progress IS NULL OR excluded.progress>progress))
+            OR (excluded.unlocked_at IS NOT NULL AND (unlocked_at IS NULL OR excluded.unlocked_at<unlocked_at))",
     )?;
     for row in rows {
         stmt.execute(params![row.id, row.progress, row.unlocked_at])?;
@@ -657,7 +719,15 @@ fn merge_rituals(tx: &Transaction, rows: &[RitualRow]) -> Result<(), ImportError
     Ok(())
 }
 
-fn merge_notifications(tx: &Transaction, rows: &[NotificationRow]) -> Result<(), ImportError> {
+fn merge_notifications(tx: &Transaction, rows: &[NotificationRow]) -> Result<usize, ImportError> {
+    if rows.is_empty() {
+        return Ok(0);
+    }
+    let last: i64 = tx.query_row(
+        "SELECT COALESCE(MAX(rowid),0) FROM notification_log",
+        [],
+        |r| r.get(0),
+    )?;
     let mut stmt = tx.prepare_cached(
         "INSERT INTO notification_log(ts, kind, title, body)
          SELECT ?1, ?2, ?3, ?4
@@ -669,7 +739,16 @@ fn merge_notifications(tx: &Transaction, rows: &[NotificationRow]) -> Result<(),
     for row in rows {
         stmt.execute(params![row.ts, row.kind, row.title, row.body])?;
     }
-    Ok(())
+    tx.execute(
+        "DELETE FROM notification_log WHERE rowid NOT IN
+           (SELECT rowid FROM notification_log ORDER BY ts DESC, rowid DESC LIMIT ?1)",
+        [KEEP_ROWS],
+    )?;
+    Ok(tx.query_row(
+        "SELECT COUNT(*) FROM notification_log WHERE rowid>?1",
+        [last],
+        |r| r.get::<_, i64>(0),
+    )? as usize)
 }
 
 #[cfg(test)]

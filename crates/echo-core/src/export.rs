@@ -29,7 +29,12 @@ pub const DATA_TABLES: &[&str] = &[
 
 /// 删除全部数据时保留的 meta 键。
 /// `welcome_at`：欢迎卡片只在安装后第一次运行时出现，删除数据后不再重复。
-pub const KEPT_META_KEYS: &[&str] = &["schema_version", "installed_at", "welcome_at"];
+pub const KEPT_META_KEYS: &[&str] = &[
+    "schema_version",
+    "installed_at",
+    "welcome_at",
+    "daemon.paused_until",
+];
 
 #[derive(Debug)]
 pub enum ExportError {
@@ -127,30 +132,34 @@ fn json_value(v: &ValueRef<'_>) -> Value {
 /// 把每张数据表（以及 meta）导出成 `<dir>\<表名>.csv`（UTF-8 带 BOM，Excel 能直接打开中文）。返回写出的文件。
 pub fn export_csv(conn: &Connection, dir: &Path) -> Result<Vec<PathBuf>, ExportError> {
     std::fs::create_dir_all(dir)?;
+    let tx = conn.unchecked_transaction()?;
     let mut out = Vec::new();
     for table in DATA_TABLES.iter().chain(std::iter::once(&"meta")) {
         let path = dir.join(format!("{table}.csv"));
-        let mut w = io::BufWriter::new(std::fs::File::create(&path)?);
-        w.write_all("\u{FEFF}".as_bytes())?;
-        for_each_row(conn, table, |names, vals| {
-            let line = match vals {
-                None => names.join(","),
-                Some(vals) => vals.iter().map(csv_field).collect::<Vec<_>>().join(","),
-            };
-            Ok(writeln!(w, "{line}")?)
+        write_export(&path, |w| {
+            w.write_all("\u{FEFF}".as_bytes())?;
+            for_each_row(&tx, table, |names, vals| {
+                let line = match vals {
+                    None => names.join(","),
+                    Some(vals) => vals.iter().map(csv_field).collect::<Vec<_>>().join(","),
+                };
+                Ok(writeln!(w, "{line}")?)
+            })?;
+            Ok(())
         })?;
-        w.flush()?;
         out.push(path);
     }
+    tx.commit()?;
     Ok(out)
 }
 
 /// 全部表导出成一个 JSON 对象：`{ "exported_at": .., "tables": { "<表名>": [ {列: 值}, .. ] } }`。
 pub fn export_json_value(conn: &Connection, exported_at: i64) -> Result<Value, ExportError> {
+    let tx = conn.unchecked_transaction()?;
     let mut tables = Map::new();
     for table in DATA_TABLES.iter().chain(std::iter::once(&"meta")) {
         let mut rows: Vec<Value> = Vec::new();
-        for_each_row(conn, table, |names, vals| {
+        for_each_row(&tx, table, |names, vals| {
             if let Some(vals) = vals {
                 let obj: Map<String, Value> = names
                     .iter()
@@ -167,7 +176,34 @@ pub fn export_json_value(conn: &Connection, exported_at: i64) -> Result<Value, E
     root.insert("app".into(), Value::from("Echo"));
     root.insert("exported_at".into(), Value::from(exported_at));
     root.insert("tables".into(), Value::Object(tables));
+    tx.commit()?;
     Ok(Value::Object(root))
+}
+
+// 同目录写完再替换目标，写入失败时保留上一次导出。
+fn write_export(
+    path: &Path,
+    write: impl FnOnce(&mut io::BufWriter<std::fs::File>) -> Result<(), ExportError>,
+) -> Result<(), ExportError> {
+    let tmp = path.with_added_extension(format!(
+        "{}.{}.tmp",
+        std::process::id(),
+        time::OffsetDateTime::now_utc().unix_timestamp_nanos()
+    ));
+    let file = std::fs::File::create_new(&tmp)?;
+    let result = (|| {
+        let mut w = io::BufWriter::new(file);
+        write(&mut w)?;
+        w.flush()?;
+        w.get_ref().sync_all()?;
+        drop(w);
+        std::fs::rename(&tmp, path)?;
+        Ok(())
+    })();
+    if result.is_err() {
+        let _ = std::fs::remove_file(tmp);
+    }
+    result
 }
 
 /// 导出为 `<dir>\echo-export.json`，返回文件路径。
@@ -178,9 +214,44 @@ pub fn export_json(
 ) -> Result<PathBuf, ExportError> {
     std::fs::create_dir_all(dir)?;
     let path = dir.join("echo-export.json");
-    let value = export_json_value(conn, exported_at)?;
-    let text = serde_json::to_string_pretty(&value).map_err(io::Error::other)?;
-    std::fs::write(&path, text)?;
+    // 表名来自固定列表。逐行序列化，避免同时保留整份 JSON 树和文本。
+    write_export(&path, |w| {
+        let tx = conn.unchecked_transaction()?;
+        write!(
+            w,
+            r#"{{"app":"Echo","exported_at":{exported_at},"tables":{{"#
+        )?;
+        for (index, table) in DATA_TABLES
+            .iter()
+            .chain(std::iter::once(&"meta"))
+            .enumerate()
+        {
+            if index > 0 {
+                w.write_all(b",")?;
+            }
+            write!(w, r#""{table}":["#)?;
+            let mut first = true;
+            for_each_row(&tx, table, |names, vals| {
+                if let Some(vals) = vals {
+                    if !first {
+                        w.write_all(b",")?;
+                    }
+                    first = false;
+                    let row: Map<String, Value> = names
+                        .iter()
+                        .cloned()
+                        .zip(vals.iter().map(json_value))
+                        .collect();
+                    serde_json::to_writer(&mut *w, &row).map_err(io::Error::other)?;
+                }
+                Ok(())
+            })?;
+            w.write_all(b"]")?;
+        }
+        w.write_all(b"}}")?;
+        tx.commit()?;
+        Ok(())
+    })?;
     Ok(path)
 }
 

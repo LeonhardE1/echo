@@ -95,7 +95,14 @@ fn json_export_is_one_object() {
 fn delete_all_keeps_schema_and_install_date() {
     let (mut db, _) = sample();
     let installed = db.installed_at().unwrap();
+    db.meta_set("daemon.paused_until", "1234").unwrap();
+    db.meta_set("reminder.state", "{}").unwrap();
     delete_all_data(&db).unwrap();
+    assert_eq!(
+        db.meta_get("daemon.paused_until").unwrap().as_deref(),
+        Some("1234")
+    );
+    assert_eq!(db.meta_get("reminder.state").unwrap(), None);
     for t in DATA_TABLES {
         let n: i64 = db
             .conn()
@@ -149,4 +156,20 @@ fn exclude_by_exe_and_sync_with_config() {
     assert_eq!(sync_excluded(db.conn(), &record).unwrap(), 2);
     assert!(db.app(b).unwrap().unwrap().excluded);
     assert_eq!(crate::stats::screen_secs(db.conn(), range).unwrap(), 3600);
+}
+
+#[test]
+fn failed_write_keeps_previous_export() {
+    let dir = tmp("interrupted");
+    std::fs::create_dir_all(&dir).unwrap();
+    let path = dir.join("echo-export.json");
+    std::fs::write(&path, "before").unwrap();
+    let result = write_export(&path, |w| {
+        w.write_all(b"partial")?;
+        Err(io::Error::other("test").into())
+    });
+    assert!(result.is_err());
+    assert_eq!(std::fs::read_to_string(path).unwrap(), "before");
+    assert_eq!(std::fs::read_dir(&dir).unwrap().count(), 1);
+    std::fs::remove_dir_all(dir).unwrap();
 }
