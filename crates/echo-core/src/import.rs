@@ -739,10 +739,12 @@ fn merge_notifications(tx: &Transaction, rows: &[NotificationRow]) -> Result<usi
     for row in rows {
         stmt.execute(params![row.ts, row.kind, row.title, row.body])?;
     }
+    // 截止秒有多条记录时优先保留本机行，防止同一文件反复导入时轮换最后几条。
     tx.execute(
         "DELETE FROM notification_log WHERE rowid NOT IN
-           (SELECT rowid FROM notification_log ORDER BY ts DESC, rowid DESC LIMIT ?1)",
-        [KEEP_ROWS],
+           (SELECT rowid FROM notification_log
+            ORDER BY ts DESC, (rowid <= ?2) DESC, rowid DESC LIMIT ?1)",
+        params![KEEP_ROWS, last],
     )?;
     Ok(tx.query_row(
         "SELECT COUNT(*) FROM notification_log WHERE rowid>?1",

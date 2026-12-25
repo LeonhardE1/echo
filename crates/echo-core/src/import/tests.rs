@@ -532,3 +532,35 @@ fn refreshes_achievement_totals_and_limits_notifications() {
         assert_eq!(state["totals"]["keys"], 38);
     }
 }
+
+#[test]
+fn reimport_at_notification_cutoff_keeps_the_same_rows() {
+    let db = Db::open_in_memory().unwrap();
+    for i in 1..KEEP_ROWS {
+        db.conn()
+            .execute(
+                "INSERT INTO notification_log VALUES(?1,'test','local','')",
+                [i],
+            )
+            .unwrap();
+    }
+    let rows: Vec<_> = ["first", "second"]
+        .into_iter()
+        .map(|title| NotificationRow {
+            ts: 0,
+            kind: "test".into(),
+            title: title.into(),
+            body: String::new(),
+        })
+        .collect();
+    let tx = db.conn().unchecked_transaction().unwrap();
+    assert_eq!(merge_notifications(&tx, &rows).unwrap(), 1);
+    assert_eq!(merge_notifications(&tx, &rows).unwrap(), 0);
+    assert_eq!(
+        tx.query_row("SELECT title FROM notification_log WHERE ts=0", [], |r| {
+            r.get::<_, String>(0)
+        })
+        .unwrap(),
+        "second"
+    );
+}
