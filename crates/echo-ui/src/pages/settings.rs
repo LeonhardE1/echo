@@ -654,6 +654,7 @@ fn decide_import(ui: &AppWindow, ctx: &AppCtx, state: &State, confirmed: bool) {
             data.set_confirm_import(false);
             match result {
                 Ok((summary, warning)) => {
+                    invalidate_statistics();
                     data.set_backup_available(true);
                     data.set_import_failed(warning.is_some());
                     data.set_import_message(import_message(&summary, warning.as_deref()).into());
@@ -667,6 +668,12 @@ fn decide_import(ui: &AppWindow, ctx: &AppCtx, state: &State, confirmed: bool) {
             refresh_after_changes(&ui);
         });
     });
+}
+
+fn invalidate_statistics() {
+    super::home::data_changed();
+    super::screen::data_changed();
+    super::keyboard::data_changed();
 }
 
 fn refresh_after_changes(ui: &AppWindow) {
@@ -741,6 +748,7 @@ fn start_delete(ui: &AppWindow, ctx: &AppCtx) {
             data.set_confirm_delete(false);
             match result {
                 Ok(((), warning)) => {
+                    invalidate_statistics();
                     data.set_import_message("".into());
                     data.set_delete_failed(warning.is_some());
                     let message = match warning {

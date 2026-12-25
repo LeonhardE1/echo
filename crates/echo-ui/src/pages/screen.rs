@@ -42,6 +42,7 @@ struct ScreenState {
     ui: slint::Weak<AppWindow>,
     ctx: Rc<AppCtx>,
     tx: RefCell<Option<mpsc::Sender<data::Job>>>,
+    generation: Cell<u64>,
     seq: Cell<u64>,
     period: Cell<Period>,
     last_day: Cell<Date>,
@@ -65,6 +66,7 @@ pub fn setup(ui: &AppWindow, ctx: &Rc<AppCtx>) {
         ui: ui.as_weak(),
         ctx: ctx.clone(),
         tx: RefCell::new(None),
+        generation: Cell::new(0),
         seq: Cell::new(0),
         period: Cell::new(Period::containing(Mode::Week, today(ctx))),
         last_day: Cell::new(today(ctx)),
@@ -222,7 +224,7 @@ impl ScreenState {
             pipe_name: self.ctx.pipe.name().to_string(),
         };
         let mut tx = self.tx.borrow_mut();
-        let sender = tx.get_or_insert_with(spawn_worker);
+        let sender = tx.get_or_insert_with(|| spawn_worker(self.generation.get()));
         self.busy.set(true);
         if sender.send(job).is_err() {
             self.busy.set(false);
@@ -318,7 +320,21 @@ impl ScreenState {
     }
 }
 
-fn spawn_worker() -> mpsc::Sender<data::Job> {
+/// 维护提交后断开缓存旧应用 ID 的查询线程，忽略已经投递到 UI 的旧结果。
+pub(super) fn data_changed() {
+    STATE.with(|slot| {
+        let Some(state) = slot.borrow().clone() else {
+            return;
+        };
+        state.generation.set(state.generation.get().wrapping_add(1));
+        state.tx.borrow_mut().take();
+        state.busy.set(false);
+        state.icons.borrow_mut().clear();
+        state.close_app();
+    });
+}
+
+fn spawn_worker(generation: u64) -> mpsc::Sender<data::Job> {
     let (tx, rx) = mpsc::channel::<data::Job>();
     let spawned = std::thread::Builder::new()
         .name("screen-query".into())
@@ -332,7 +348,9 @@ fn spawn_worker() -> mpsc::Sender<data::Job> {
                 let out = worker.run(&job);
                 let _ = slint::invoke_from_event_loop(move || {
                     STATE.with(|s| {
-                        if let Some(state) = s.borrow().as_ref() {
+                        if let Some(state) = s.borrow().as_ref()
+                            && state.generation.get() == generation
+                        {
                             state.apply(out);
                         }
                     });

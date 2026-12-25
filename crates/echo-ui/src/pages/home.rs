@@ -30,6 +30,7 @@ struct HomeState {
     ui: slint::Weak<AppWindow>,
     ctx: Rc<AppCtx>,
     tx: RefCell<Option<mpsc::Sender<data::Job>>>,
+    generation: Cell<u64>,
     /// 有一次刷新还没回来时不再发新的
     busy: Cell<bool>,
     /// 打开界面时发现后台没在运行，已经自动拉起过一次（只试一次，失败时仍显示「开始记录」按钮）
@@ -52,6 +53,7 @@ pub fn setup(ui: &AppWindow, ctx: &Rc<AppCtx>) {
         ui: ui.as_weak(),
         ctx: ctx.clone(),
         tx: RefCell::new(None),
+        generation: Cell::new(0),
         busy: Cell::new(false),
         auto_started: Cell::new(false),
         icons: RefCell::new(HashMap::new()),
@@ -164,7 +166,7 @@ impl HomeState {
             pipe_name: self.ctx.pipe.name().to_string(),
         };
         let mut tx = self.tx.borrow_mut();
-        let sender = tx.get_or_insert_with(spawn_worker);
+        let sender = tx.get_or_insert_with(|| spawn_worker(self.generation.get()));
         if sender.send(job).is_err() {
             // 后台线程意外退出：下次重新起一个
             *tx = None;
@@ -297,8 +299,21 @@ impl HomeState {
     }
 }
 
+/// 维护提交后断开缓存旧应用 ID 的查询线程，忽略已经投递到 UI 的旧结果。
+pub(super) fn data_changed() {
+    STATE.with(|slot| {
+        let Some(state) = slot.borrow().clone() else {
+            return;
+        };
+        state.generation.set(state.generation.get().wrapping_add(1));
+        state.tx.borrow_mut().take();
+        state.busy.set(false);
+        state.icons.borrow_mut().clear();
+    });
+}
+
 /// 起后台线程：串行处理刷新请求（积压时只做最新的一次），结果交回界面线程。
-fn spawn_worker() -> mpsc::Sender<data::Job> {
+fn spawn_worker(generation: u64) -> mpsc::Sender<data::Job> {
     let (tx, rx) = mpsc::channel::<data::Job>();
     let spawned = std::thread::Builder::new()
         .name("home-data".into())
@@ -311,7 +326,9 @@ fn spawn_worker() -> mpsc::Sender<data::Job> {
                 let out = worker.run(&job);
                 let sent = slint::invoke_from_event_loop(move || {
                     STATE.with(|s| {
-                        if let Some(state) = s.borrow().as_ref() {
+                        if let Some(state) = s.borrow().as_ref()
+                            && state.generation.get() == generation
+                        {
                             state.apply(out);
                         }
                     });
