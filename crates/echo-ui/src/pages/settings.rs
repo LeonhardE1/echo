@@ -2,8 +2,8 @@
 //!
 //! - 通过 AppCtx 保存设置（写 config.toml 并给 daemon 发 `ReloadConfig`）；
 //! - 统计名单改动后，还要用读写连接把 db 里 `app.excluded` 同步成和配置一致；
-//! - 暂停 / 恢复 / 状态走 daemon 管道；删除全部数据时先让 daemon 暂停，删完再恢复，避免写入冲突；
-//! - 导出、删除放到后台线程，结果用 `slint::invoke_from_event_loop` 交回界面线程。
+//! - 暂停 / 恢复 / 状态走 daemon 管道；导入和删除使用后台维护模式；
+//! - 导入、导出、删除排在同一设置线程，结果用 `slint::invoke_from_event_loop` 交回界面线程。
 
 use std::cell::RefCell;
 use std::path::{Path, PathBuf};
@@ -18,6 +18,7 @@ use echo_core::ipc::{PauseFor, Request, Response};
 use slint::{ComponentHandle, ModelRc, VecModel};
 
 use crate::app::AppCtx;
+use crate::file_dialog::{Pick, choose};
 use crate::ipc_client::{DEFAULT_TIMEOUT, request};
 use crate::{AppWindow, DeveloperData, ListedApp, Page, SettingsData, theme};
 
@@ -31,6 +32,7 @@ const DAY_START_SLOTS: i32 = 13;
 struct State {
     /// 最近一次导出的目录（「打开文件夹」用）
     export_dir: RefCell<Option<PathBuf>>,
+    pending_import: RefCell<Option<PathBuf>>,
     /// 只有最近一次请求可以更新状态（切页、手动刷新、暂停/恢复可能相继发生）。
     status_seq: Arc<AtomicU64>,
 }
@@ -415,7 +417,8 @@ fn setup_privacy(ui: &AppWindow, ctx: &Rc<AppCtx>, state: &Rc<State>) {
     let (weak, c, s) = (ui.as_weak(), ctx.clone(), state.clone());
     data.on_export(move |json| {
         if let Some(ui) = weak.upgrade() {
-            start_export(&ui, &s, json, &c.config().record.time_zone());
+            let tz = c.config().record.time_zone();
+            start_export(&ui, &c, &s, json, &tz);
         }
     });
 
@@ -426,10 +429,25 @@ fn setup_privacy(ui: &AppWindow, ctx: &Rc<AppCtx>, state: &Rc<State>) {
         }
     });
 
-    let (weak, c) = (ui.as_weak(), ctx.clone());
+    let (weak, s) = (ui.as_weak(), state.clone());
     data.on_import_json(move || {
         if let Some(ui) = weak.upgrade() {
-            start_import(&ui, &c);
+            select_import(&ui, &s);
+        }
+    });
+
+    let (weak, c, s) = (ui.as_weak(), ctx.clone(), state.clone());
+    data.on_decide_import(move |confirmed| {
+        if let Some(ui) = weak.upgrade() {
+            decide_import(&ui, &c, &s, confirmed);
+        }
+    });
+
+    data.on_show_backup(|| {
+        if let Ok(dir) = echo_core::paths::data_dir() {
+            let _ = std::process::Command::new("explorer.exe")
+                .arg(dir.join("backups"))
+                .spawn();
         }
     });
 
@@ -468,10 +486,15 @@ fn apply_status(ui: &AppWindow, result: std::io::Result<Response>, tz: &dyn Time
             data.set_paused(s.paused_until.is_some());
             data.set_pause_status(pause_status_text(s.paused_until, s.now, tz).into());
         }
-        _ => {
+        result => {
             data.set_daemon_running(false);
             data.set_paused(false);
-            data.set_pause_status("后台记录程序没有运行".into());
+            let message = match result {
+                Err(e) if e.kind() == std::io::ErrorKind::NotFound => "未找到后台记录程序",
+                Err(e) if e.kind() == std::io::ErrorKind::TimedOut => "后台响应超时，请稍后重试",
+                _ => "无法确认后台记录状态，请检查后台程序",
+            };
+            data.set_pause_status(message.into());
         }
     }
 }
@@ -496,12 +519,28 @@ fn now_unix() -> i64 {
 }
 
 /// 选目录 → 后台线程导出到 `<目录>\Echo 导出 YYYY-MM-DD` → 回到界面线程显示结果。
-fn start_export(ui: &AppWindow, state: &State, json: bool, tz: &dyn TimeZone) {
+fn start_export(ui: &AppWindow, ctx: &AppCtx, state: &State, json: bool, tz: &dyn TimeZone) {
     let data = ui.global::<SettingsData>();
-    let Some(base) = folder_picker::pick(crate::window::hwnd(), "选择导出位置") else {
+    if !data.get_can_start() {
         return;
+    }
+    data.set_picking(true);
+    let picked = choose(crate::window::hwnd(), Pick::Folder);
+    data.set_picking(false);
+    let base = match picked {
+        Ok(Some(base)) => base,
+        Ok(None) => return,
+        Err(e) => {
+            data.set_export_failed(true);
+            data.set_export_done(false);
+            data.set_export_message(e.into());
+            return;
+        }
     };
     let Ok(db_path) = echo_core::paths::db_path() else {
+        data.set_export_failed(true);
+        data.set_export_done(false);
+        data.set_export_message("无法确定数据库位置".into());
         return;
     };
     if !db_path.exists() {
@@ -522,8 +561,8 @@ fn start_export(ui: &AppWindow, state: &State, json: bool, tz: &dyn TimeZone) {
     data.set_export_message("正在导出…".into());
 
     let weak = ui.as_weak();
-    std::thread::spawn(move || {
-        let result = export_to(&db_path, &dir, json, now);
+    ctx.pipe.enqueue(move |_| {
+        let result = guarded(|| export_to(&db_path, &dir, json, now));
         let _ = slint::invoke_from_event_loop(move || {
             let Some(ui) = weak.upgrade() else { return };
             let data = ui.global::<SettingsData>();
@@ -553,122 +592,162 @@ fn export_to(db_path: &Path, dir: &Path, json: bool, now: i64) -> Result<(), Str
     result.map_err(|e| e.to_string())
 }
 
-/// 选 `echo-export.json` → 后台线程里「daemon 暂停 → 合并导入 → 恢复原来的暂停状态」→ 回到界面线程显示结果。
-fn start_import(ui: &AppWindow, ctx: &Rc<AppCtx>) {
+/// 只在工作线程的任务边界捕获异常；事务、后台维护和文件句柄均先随栈展开释放。
+fn guarded<T>(
+    job: impl FnOnce() -> Result<T, String> + std::panic::UnwindSafe,
+) -> Result<T, String> {
+    std::panic::catch_unwind(job)
+        .unwrap_or_else(|_| Err("操作意外中断，请检查数据和后台状态".into()))
+}
+
+fn select_import(ui: &AppWindow, state: &State) {
     let data = ui.global::<SettingsData>();
-    if data.get_importing() || data.get_exporting() || data.get_deleting() {
+    if !data.get_can_start() {
         return;
     }
-    let Some(path) = crate::file_dialog::choose_json(crate::window::hwnd()) else {
+    data.set_picking(true);
+    let picked = choose(crate::window::hwnd(), Pick::Json);
+    data.set_picking(false);
+    match picked {
+        Ok(None) => {}
+        Err(e) => {
+            data.set_import_failed(true);
+            data.set_import_message(e.into());
+        }
+        Ok(Some(path)) => {
+            data.set_import_name(display_filename(&path).into());
+            *state.pending_import.borrow_mut() = Some(path);
+            data.set_confirm_import(true);
+        }
+    }
+}
+
+fn display_filename(path: &Path) -> String {
+    let name = path.file_name().unwrap_or_default().to_string_lossy();
+    let mut chars = name.chars();
+    let mut short: String = chars.by_ref().take(48).collect();
+    if chars.next().is_some() {
+        short.push('…');
+    }
+    short
+}
+
+fn decide_import(ui: &AppWindow, ctx: &AppCtx, state: &State, confirmed: bool) {
+    let data = ui.global::<SettingsData>();
+    if !data.get_confirm_import() || data.get_data_busy() || data.get_confirm_delete() {
+        return;
+    }
+    let path = state.pending_import.borrow_mut().take();
+    let Some(path) = path.filter(|_| confirmed) else {
+        data.set_confirm_import(false);
         return;
     };
     data.set_importing(true);
     data.set_import_failed(false);
-    data.set_import_message("正在导入…".into());
+    data.set_import_message("正在校验、备份并合并数据…".into());
     let weak = ui.as_weak();
     ctx.pipe.enqueue(move |pipe| {
-        let result = import_from_file(pipe, &path);
-        let _ = slint::invoke_from_event_loop(move || {
-            let Some(ui) = weak.upgrade() else { return };
+        let result = guarded(|| import_from_file(pipe, &path));
+        let _ = weak.upgrade_in_event_loop(move |ui| {
             let data = ui.global::<SettingsData>();
             data.set_importing(false);
+            data.set_confirm_import(false);
             match result {
-                Ok(summary) => {
-                    data.set_import_failed(false);
-                    data.set_import_message(import_message(&summary).into());
+                Ok((summary, warning)) => {
+                    data.set_backup_available(true);
+                    data.set_import_failed(warning.is_some());
+                    data.set_import_message(import_message(&summary, warning.as_deref()).into());
+                    data.set_delete_message("".into());
                 }
                 Err(e) => {
-                    echo_core::log_error!("导出 JSON 导入失败：{e}");
                     data.set_import_failed(true);
                     data.set_import_message(format!("导入失败：{e}").into());
                 }
             }
+            refresh_after_changes(&ui);
         });
     });
 }
 
-fn import_message(summary: &ImportSummary) -> String {
-    let total = summary.apps_added
-        + summary.apps_matched
-        + summary.focus_spans
-        + summary.presence_spans
-        + summary.input_minutes
-        + summary.key_hours
-        + summary.shortcuts
-        + summary.sys_events
-        + summary.achievements
-        + summary.rituals
-        + summary.notifications;
-    if total == 0 {
-        return "文件里没有可合并的数据".into();
+fn refresh_after_changes(ui: &AppWindow) {
+    let router = ui.global::<crate::Router>();
+    let page = router.get_current();
+    if page == Page::Settings {
+        ui.global::<SettingsData>().invoke_refresh_section(2);
+    } else {
+        // 工作期间可能已切到统计页。
+        router.invoke_navigated(page);
     }
-    format!(
-        "已合并导入：应用 +{}（匹配 {}），屏幕区间 {} 条，键鼠 {} 条，按键小时 {} 条，快捷键 {} 条，通知 {} 条",
-        summary.apps_added,
-        summary.apps_matched,
-        summary.focus_spans,
-        summary.input_minutes,
-        summary.key_hours,
-        summary.shortcuts,
-        summary.notifications
-    )
 }
 
-fn import_from_file(pipe: &str, path: &Path) -> Result<ImportSummary, String> {
-    let text = std::fs::read_to_string(path).map_err(|e| format!("读取文件失败：{e}"))?;
-    let send = |req: Request| {
-        if let Err(e) = request(pipe, &req, DEFAULT_TIMEOUT) {
-            echo_core::log_warn!("通知 daemon 失败（{req:?}）：{e}");
-        }
-    };
-    // None：daemon 没运行；Some(x)：原来的暂停状态。先暂停（会先把内存数据落盘），导入后再恢复。
-    let before = match request(pipe, &Request::Status, DEFAULT_TIMEOUT) {
-        Ok(Response::Status(s)) => Some(s.paused_until),
-        _ => None,
-    };
-    if before.is_some() {
-        send(Request::Pause {
-            duration: PauseFor::Minutes(10),
-        });
+fn import_message(s: &ImportSummary, warning: Option<&str>) -> String {
+    let mut message = format!(
+        "已导入 · 新增 {}，合并 {}，跳过 {}\n应用新增 {}、匹配 {}，屏幕 {}，在场与离开 {}，键鼠 {}，按键小时 {}，快捷键 {}，系统事件 {}，成就 {}，仪式 {}，通知 {}\n备份：{}",
+        s.added,
+        s.merged,
+        s.skipped,
+        s.apps_added,
+        s.apps_matched,
+        s.focus_spans,
+        s.presence_spans,
+        s.input_minutes,
+        s.key_hours,
+        s.shortcuts,
+        s.sys_events,
+        s.achievements,
+        s.rituals,
+        s.notifications,
+        s.backup_path
+            .file_name()
+            .unwrap_or_default()
+            .to_string_lossy()
+    );
+    if let Some(warning) = warning {
+        message.push('\n');
+        message.push_str(warning);
     }
-    let result = (|| {
+    message
+}
+
+fn import_from_file(pipe: &str, path: &Path) -> Result<(ImportSummary, Option<String>), String> {
+    let prepared = echo_core::import::read_export(path).map_err(|e| e.to_string())?;
+    crate::maintenance::run(pipe, || {
+        let config_path = echo_core::paths::config_path().map_err(|e| e.to_string())?;
+        let config = echo_core::config::Config::load(&config_path)
+            .map_err(|_| "无法读取本机记录规则，请检查配置文件".to_string())?;
+        let backups = echo_core::paths::data_dir()
+            .map_err(|e| e.to_string())?
+            .join("backups");
         let db_path = echo_core::paths::db_path().map_err(|e| e.to_string())?;
         let db = Db::open(&db_path).map_err(|e| e.to_string())?;
-        echo_core::import::import_json_str(db.conn(), &text).map_err(|e| e.to_string())
-    })();
-    match before {
-        Some(None) => send(Request::Resume),
-        Some(Some(until)) => {
-            // 原来就在暂停：按剩余时间重新暂停
-            let left = (until - now_unix()).max(60);
-            send(Request::Pause {
-                duration: PauseFor::Minutes(((left + 59) / 60) as u32),
-            });
-        }
-        None => {}
-    }
-    result
+        prepared
+            .apply(db.conn(), &config.record, &backups)
+            .map_err(|e| e.to_string())
+    })
 }
 
-/// 删除全部数据：后台线程里「daemon 暂停 → 删除 → 恢复原来的状态」。
 fn start_delete(ui: &AppWindow, ctx: &AppCtx) {
     let data = ui.global::<SettingsData>();
-    if data.get_deleting() {
+    if !data.get_confirm_delete() || data.get_data_busy() || data.get_confirm_import() {
         return;
     }
     data.set_deleting(true);
     let weak = ui.as_weak();
     ctx.pipe.enqueue(move |pipe| {
-        let result = delete_everything(pipe);
-        let _ = slint::invoke_from_event_loop(move || {
-            let Some(ui) = weak.upgrade() else { return };
+        let result = guarded(|| crate::maintenance::run(pipe, delete_everything));
+        let _ = weak.upgrade_in_event_loop(move |ui| {
             let data = ui.global::<SettingsData>();
             data.set_deleting(false);
             data.set_confirm_delete(false);
             match result {
-                Ok(()) => {
-                    data.set_delete_failed(false);
-                    data.set_delete_message("已删除全部数据".into());
+                Ok(((), warning)) => {
+                    data.set_import_message("".into());
+                    data.set_delete_failed(warning.is_some());
+                    let message = match warning {
+                        Some(warning) => format!("已清空数据库。{warning}"),
+                        None => "已清空数据库，备份和导出文件仍保留".into(),
+                    };
+                    data.set_delete_message(message.into());
                 }
                 Err(e) => {
                     echo_core::log_error!("删除全部数据失败：{e}");
@@ -676,47 +755,19 @@ fn start_delete(ui: &AppWindow, ctx: &AppCtx) {
                     data.set_delete_message(format!("删除失败：{e}").into());
                 }
             }
+            refresh_after_changes(&ui);
         });
     });
 }
 
-fn delete_everything(pipe: &str) -> Result<(), String> {
-    let send = |req: Request| {
-        if let Err(e) = request(pipe, &req, DEFAULT_TIMEOUT) {
-            echo_core::log_warn!("通知 daemon 失败（{req:?}）：{e}");
-        }
-    };
-    // None：daemon 没运行；Some(x)：原来的暂停状态
-    let before = match request(pipe, &Request::Status, DEFAULT_TIMEOUT) {
-        Ok(Response::Status(s)) => Some(s.paused_until),
-        _ => None,
-    };
-    if before.is_some() {
-        // 暂停时 daemon 会先把内存里的数据落盘，之后不再写入
-        send(Request::Pause {
-            duration: PauseFor::Minutes(10),
-        });
-    }
+fn delete_everything() -> Result<(), String> {
     let path = echo_core::paths::db_path().map_err(|e| e.to_string())?;
-    let result = if path.exists() {
+    if path.try_exists().map_err(|e| e.to_string())? {
         Db::open(&path)
             .and_then(|db| echo_core::export::delete_all_data(&db))
-            .map_err(|e| e.to_string())
-    } else {
-        Ok(())
-    };
-    match before {
-        Some(None) => send(Request::Resume),
-        Some(Some(until)) => {
-            // 原来就在暂停：按剩余时间重新暂停
-            let left = (until - now_unix()).max(60);
-            send(Request::Pause {
-                duration: PauseFor::Minutes(((left + 59) / 60) as u32),
-            });
-        }
-        None => {}
+            .map_err(|e| e.to_string())?;
     }
-    result
+    Ok(())
 }
 
 fn refresh_autostart(ui: &AppWindow) {
@@ -799,94 +850,48 @@ mod autostart {
     }
 }
 
-// ---------------------------------------------------------------- 选择文件夹
-
-/// 系统的「浏览文件夹」对话框（`SHBrowseForFolderW`，新样式，可新建文件夹）。取消返回 `None`。
-mod folder_picker {
-    use std::ffi::OsString;
-    use std::os::windows::ffi::OsStringExt;
-    use std::path::PathBuf;
-
-    use std::ffi::c_void;
-
-    use windows_sys::Win32::Foundation::HWND;
-    use windows_sys::Win32::System::Com::{
-        COINIT_APARTMENTTHREADED, CoInitializeEx, CoTaskMemFree, CoUninitialize,
-    };
-
-    // windows-sys 里这几个声明需要 `Win32_UI_Shell_Common` feature，这里直接声明（布局同 shlobj_core.h）。
-    #[repr(C)]
-    struct BrowseInfoW {
-        hwnd_owner: HWND,
-        pidl_root: *const c_void,
-        display_name: *mut u16,
-        title: *const u16,
-        flags: u32,
-        callback: *const c_void,
-        lparam: isize,
-        image: i32,
-    }
-
-    const BIF_RETURNONLYFSDIRS: u32 = 0x0001;
-    const BIF_NEWDIALOGSTYLE: u32 = 0x0040;
-    const GPFIDL_DEFAULT: i32 = 0;
-
-    #[link(name = "shell32")]
-    unsafe extern "system" {
-        fn SHBrowseForFolderW(lpbi: *const BrowseInfoW) -> *mut c_void;
-        fn SHGetPathFromIDListEx(pidl: *const c_void, path: *mut u16, cch: u32, opts: i32) -> i32;
-    }
-
-    use crate::window::wide;
-
-    /// 支持长路径
-    const PATH_CAP: usize = 32_768;
-
-    pub fn pick(owner: Option<HWND>, title: &str) -> Option<PathBuf> {
-        // SAFETY: 界面线程是 STA（winit 已初始化 OLE 时返回 S_FALSE，同样需要配对 Uninitialize）
-        let hr = unsafe { CoInitializeEx(std::ptr::null(), COINIT_APARTMENTTHREADED as u32) };
-        let com = hr >= 0;
-        let title = wide(title);
-        let mut display = vec![0u16; 260];
-        let info = BrowseInfoW {
-            hwnd_owner: owner.unwrap_or(std::ptr::null_mut()),
-            pidl_root: std::ptr::null(),
-            display_name: display.as_mut_ptr(),
-            title: title.as_ptr(),
-            flags: BIF_RETURNONLYFSDIRS | BIF_NEWDIALOGSTYLE,
-            callback: std::ptr::null(),
-            lparam: 0,
-            image: 0,
-        };
-        // SAFETY: info 里的缓冲区在调用期间有效
-        let pidl = unsafe { SHBrowseForFolderW(&info) };
-        let result = if pidl.is_null() {
-            None
-        } else {
-            let mut buf = vec![0u16; PATH_CAP];
-            // SAFETY: buf 长度已告知；pidl 由系统分配，用 CoTaskMemFree 释放
-            let ok = unsafe {
-                let ok =
-                    SHGetPathFromIDListEx(pidl, buf.as_mut_ptr(), PATH_CAP as u32, GPFIDL_DEFAULT);
-                CoTaskMemFree(pidl.cast_const());
-                ok
-            };
-            let len = buf.iter().position(|&c| c == 0).unwrap_or(0);
-            (ok != 0 && len > 0).then(|| PathBuf::from(OsString::from_wide(&buf[..len])))
-        };
-        if com {
-            // SAFETY: 与上面成功的 CoInitializeEx 配对
-            unsafe { CoUninitialize() };
-        }
-        result
-    }
-}
-
 #[cfg(test)]
 mod tests {
     use echo_core::daytime::FixedOffset;
 
     use super::*;
+
+    #[test]
+    fn summary_includes_less_common_records_and_recovery_warning() {
+        let summary = ImportSummary {
+            added: 4,
+            merged: 2,
+            skipped: 6,
+            presence_spans: 1,
+            sys_events: 1,
+            achievements: 1,
+            rituals: 1,
+            backup_path: PathBuf::from(r"D:\backups\before.db"),
+            ..Default::default()
+        };
+        let text = import_message(&summary, Some("后台恢复未确认"));
+        for detail in [
+            "新增 4，合并 2，跳过 6",
+            "在场与离开 1",
+            "系统事件 1",
+            "成就 1",
+            "仪式 1",
+            "before.db",
+            "后台恢复未确认",
+        ] {
+            assert!(text.contains(detail), "{text}");
+        }
+        assert!(!text.contains("失败"));
+        assert!(!text.contains("D:"));
+    }
+
+    #[cfg(panic = "unwind")]
+    #[test]
+    fn panic_does_not_leave_settings_worker_stuck() {
+        let result = guarded::<()>(|| panic!("synthetic error"));
+        assert!(result.is_err());
+        assert_eq!(guarded(|| Ok(42)), Ok(42));
+    }
 
     #[test]
     fn day_start_roundtrip() {

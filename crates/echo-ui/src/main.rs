@@ -11,6 +11,7 @@ mod clock;
 mod file_dialog;
 mod fonts;
 mod ipc_client;
+mod maintenance;
 mod pages;
 mod placement;
 mod protocol;

@@ -453,6 +453,7 @@ export component ConfirmDialog {
     in property <string> title;
     in property <string> message;
     in property <string> confirm-text: "确定";
+    in property <bool> destructive: true;
     in property <bool> busy;
     callback confirmed();
     callback cancelled();
@@ -518,7 +519,7 @@ export component ConfirmDialog {
                 }
                 Button {
                     text: root.confirm-text;
-                    kind: ButtonKind.danger;
+                    kind: root.destructive ? ButtonKind.danger : ButtonKind.primary;
                     enabled: !root.busy;
                     clicked => { root.confirmed(); }
                 }

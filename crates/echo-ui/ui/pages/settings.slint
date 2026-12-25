@@ -53,6 +53,9 @@ export global SettingsData {
     /// 0：30 分钟 / 1：1 小时 / 2：直到明天
     callback pause(kind: int);
     callback resume();
+    in property <bool> picking;
+    out property <bool> data-busy: picking || exporting || deleting || importing;
+    out property <bool> can-start: !data-busy && !confirm-delete && !confirm-import;
     in property <bool> exporting;
     in property <string> export-message;
     in property <bool> export-failed;
@@ -64,6 +67,11 @@ export global SettingsData {
     in property <string> import-message;
     in property <bool> import-failed;
     callback import-json();
+    in property <bool> confirm-import;
+    in property <string> import-name;
+    callback decide-import(confirmed: bool);
+    in property <bool> backup-available;
+    callback show-backup();
     in-out property <bool> confirm-delete;
     in property <bool> deleting;
     in property <string> delete-message;
@@ -350,12 +358,13 @@ export component SettingsPage {
                             description: SettingsData.pause-status;
                             if !SettingsData.paused: HorizontalLayout {
                                 spacing: Theme.space-8;
-                                Button { text: "30 分钟"; enabled: SettingsData.daemon-running; clicked => { SettingsData.pause(0); } }
-                                Button { text: "1 小时"; enabled: SettingsData.daemon-running; clicked => { SettingsData.pause(1); } }
-                                Button { text: "直到明天"; enabled: SettingsData.daemon-running; clicked => { SettingsData.pause(2); } }
+                                Button { text: "30 分钟"; enabled: SettingsData.daemon-running && SettingsData.can-start; clicked => { SettingsData.pause(0); } }
+                                Button { text: "1 小时"; enabled: SettingsData.daemon-running && SettingsData.can-start; clicked => { SettingsData.pause(1); } }
+                                Button { text: "直到明天"; enabled: SettingsData.daemon-running && SettingsData.can-start; clicked => { SettingsData.pause(2); } }
                             }
                             if SettingsData.paused: Button {
                                 text: "继续记录";
+                                enabled: SettingsData.can-start;
                                 icon: Icons.play;
                                 kind: ButtonKind.primary;
                                 clicked => { SettingsData.resume(); }
@@ -375,13 +384,13 @@ export component SettingsPage {
                             Button {
                                 text: "CSV";
                                 icon: Icons.download;
-                                enabled: !SettingsData.exporting;
+                                enabled: SettingsData.can-start;
                                 clicked => { SettingsData.export(false); }
                             }
                             Button {
                                 text: "JSON";
                                 icon: Icons.download;
-                                enabled: !SettingsData.exporting;
+                                enabled: SettingsData.can-start;
                                 clicked => { SettingsData.export(true); }
                             }
                         }
@@ -389,12 +398,17 @@ export component SettingsPage {
                         SettingRow {
                             title: "合并导入";
                             description: SettingsData.import-message != "" ? SettingsData.import-message
-                                : "选择 Echo 导出的 echo-export.json 并入当前数据，不覆盖现有记录，可重复导入";
+                                : "仅支持 Echo 导出的 echo-export.json（最大 64 MiB），可重复导入";
                             description-danger: SettingsData.import-failed;
+                            if SettingsData.backup-available: Button {
+                                kind: ButtonKind.text;
+                                text: "查看备份";
+                                clicked => { SettingsData.show-backup(); }
+                            }
                             Button {
                                 text: SettingsData.importing ? "正在导入…" : "选择 JSON 文件";
                                 icon: Icons.file-text;
-                                enabled: !SettingsData.importing && !SettingsData.exporting && !SettingsData.deleting;
+                                enabled: SettingsData.can-start;
                                 clicked => { SettingsData.import-json(); }
                             }
                         }
@@ -409,6 +423,7 @@ export component SettingsPage {
                                 destructive: true;
                                 icon: Icons.trash-2;
                                 text: "删除全部数据";
+                                enabled: SettingsData.can-start;
                                 clicked => { SettingsData.confirm-delete = true; }
                             }
                         }
@@ -483,11 +498,23 @@ export component SettingsPage {
         }
     }
 
+    if SettingsData.confirm-import: ConfirmDialog {
+        width: root.width;
+        height: root.height;
+        title: "合并导入数据？";
+        message: "文件：" + SettingsData.import-name + "\n\n将按本机记录规则合并，重叠时段优先保留本机记录。设置不变。\n\n写入前会将原数据库保存在本机数据目录的 backups 文件夹。备份包含使用记录，需手动恢复或删除。";
+        confirm-text: SettingsData.importing ? "正在导入…" : "合并导入";
+        destructive: false;
+        busy: SettingsData.importing;
+        confirmed => { SettingsData.decide-import(true); }
+        cancelled => { SettingsData.decide-import(false); }
+    }
+
     if SettingsData.confirm-delete: ConfirmDialog {
         width: root.width;
         height: root.height;
         title: "删除全部数据？";
-        message: "所有屏幕使用、键盘统计、成就和仪式记录都会被永久删除，无法恢复。设置会保留。建议先导出一份。";
+        message: "将永久清空当前数据库中的使用记录、统计、成就和仪式。设置、导出文件和 backups 中的导入前备份会保留。";
         confirm-text: SettingsData.deleting ? "正在删除…" : "删除";
         busy: SettingsData.deleting;
         confirmed => { SettingsData.delete-all(); }
