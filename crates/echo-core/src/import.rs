@@ -265,6 +265,25 @@ fn path_key(path: &str) -> String {
         .collect()
 }
 
+impl AppRow {
+    fn filename(&self) -> &str {
+        self.exe_path.rsplit(['\\', '/']).next().unwrap_or_default()
+    }
+
+    fn valid_name(&self) -> bool {
+        // Windows 的应用执行别名（例如 wt.exe）可以和实际进程名不同。
+        let filename = self.filename();
+        let path = path_key(&self.exe_path);
+        path_key(filename) == path_key(&self.exe_name)
+            || (path
+                .rsplit_once('\\')
+                .is_some_and(|(dir, _)| dir.ends_with(r"\WINDOWSAPPS"))
+                && path.ends_with(".EXE")
+                && self.exe_name.to_ascii_lowercase().ends_with(".exe")
+                && !self.exe_name.contains(['\\', '/', ':']))
+    }
+}
+
 impl Export {
     fn validate(self) -> Result<PreparedImport, ImportError> {
         let t = self.tables;
@@ -301,10 +320,7 @@ impl Export {
                     && r.exe_path.len() <= 131072
                     && !r.exe_path.chars().any(char::is_control)
                     && label(&r.exe_name)
-                    && r.exe_path
-                        .rsplit(['\\', '/'])
-                        .next()
-                        .is_some_and(|name| path_key(name) == path_key(&r.exe_name))
+                    && r.valid_name()
                     && r.display_name.as_deref().is_none_or(text),
                 "应用编号、路径或名称无效",
             )?;
@@ -495,7 +511,8 @@ fn merge_apps(
     }
     for row in rows {
         let key = path_key(&row.exe_path);
-        let excluded = record.is_excluded(&row.exe_name);
+        // 别名和进程名都要满足本机规则。
+        let excluded = record.is_excluded(&row.exe_name) || record.is_excluded(row.filename());
         let id = if let Some(&id) = existing.get(&key) {
             s.apps_matched += 1;
             let updated=tx.execute(

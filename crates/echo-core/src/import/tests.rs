@@ -564,3 +564,39 @@ fn reimport_at_notification_cutoff_keeps_the_same_rows() {
         "second"
     );
 }
+
+#[test]
+fn windows_execution_alias_roundtrips_and_respects_both_names() {
+    let source = seed_source();
+    source.conn().execute(
+        r"UPDATE app SET exe_path='C:\User\WindowsApps\wt.exe', exe_name='WindowsTerminal.exe' WHERE id=1", []
+    ).unwrap();
+    let value = export_json_value(source.conn(), 42).unwrap();
+    for (names, expected) in [
+        (vec![], false),
+        (vec!["wt.exe"], true),
+        (vec!["WindowsTerminal.exe"], true),
+    ] {
+        let target = Db::open_in_memory().unwrap();
+        let record = Record {
+            excluded_apps: names.into_iter().map(String::from).collect(),
+            ..Record::default()
+        };
+        let tx = target.conn().unchecked_transaction().unwrap();
+        serde_json::from_value::<Export>(value.clone())
+            .unwrap()
+            .validate()
+            .unwrap()
+            .merge(&tx, &record)
+            .unwrap();
+        assert_eq!(
+            tx.query_row(
+                "SELECT excluded FROM app WHERE exe_name='WindowsTerminal.exe'",
+                [],
+                |r| r.get::<_, bool>(0)
+            )
+            .unwrap(),
+            expected
+        );
+    }
+}
