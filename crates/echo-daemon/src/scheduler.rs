@@ -80,6 +80,9 @@ impl Scheduler {
 impl Daemon {
     /// 推进一次提醒状态机。
     pub fn run_reminders(&mut self, now: i64) {
+        if self.maintenance.is_some() {
+            return;
+        }
         let paused = self.rec.is_paused();
         let active = self.rec.is_recording() && !self.rec.is_away();
         let usage = if active {

@@ -29,6 +29,11 @@ pub const PROTOCOL_VERSION: u32 = 1;
 /// 单行最大长度，读端超过就断开，防止异常数据撑爆内存。
 pub const MAX_LINE_BYTES: usize = 4 * 1024 * 1024;
 
+/// 在维护期间保留单实例句柄，即使 daemon 意外退出也不允许新实例进入数据库。
+pub const DAEMON_MUTEX: &str = r"Local\Echo.Daemon";
+/// 由 UI 操作线程持有。线程或进程退出时 Windows 自动放弃所有权。
+pub const MAINTENANCE_MUTEX: &str = r"Local\Echo.Maintenance";
+
 const PIPE_PREFIX: &str = r"\\.\pipe\Echo.";
 
 /// 指定用户的管道名。用户名里管道名不允许的字符（`\`）和非 ASCII 可见字符替换成 `_`。
@@ -94,6 +99,10 @@ pub enum Request {
     },
     /// UI 执行完 `export::delete_all_data` 后发送：daemon 清空内存里的 app_id 缓存和未落盘数据
     DataReset,
+    /// 临时停止采集并确认落盘，不覆盖用户暂停截止时间。
+    BeginMaintenance,
+    /// UI 释放维护锁后刷新缓存，恢复先前的采集状态。可重试。
+    EndMaintenance,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -316,6 +325,8 @@ mod tests {
                 minutes: 10,
             },
             Request::DataReset,
+            Request::BeginMaintenance,
+            Request::EndMaintenance,
         ] {
             assert_eq!(Request::from_line(&req.to_line()).unwrap(), req);
         }

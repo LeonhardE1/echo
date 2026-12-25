@@ -20,7 +20,7 @@ use windows_sys::Win32::System::Threading::{
 
 use crate::win::{OwnedHandle, wide};
 
-pub const MUTEX_NAME: &str = r"Local\Echo.Daemon";
+pub use ipc::DAEMON_MUTEX as MUTEX_NAME;
 const QUIT_WAIT: Duration = Duration::from_secs(5);
 
 pub fn quit_running() -> i32 {

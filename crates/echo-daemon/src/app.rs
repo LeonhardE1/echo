@@ -70,6 +70,7 @@ pub struct Daemon {
     display_notify: HPOWERNOTIFY,
     suspend_notify: HPOWERNOTIFY,
     last_minute: i64,
+    pub maintenance: Option<crate::win::OwnedHandle>,
     pub paused_until: Option<i64>,
     pub last_fg: HWND,
     pub media_source: Option<idle::Source>,
@@ -107,6 +108,7 @@ impl Daemon {
             display_notify: 0,
             suspend_notify: 0,
             last_minute: now / 60,
+            maintenance: None,
             paused_until: None,
             last_fg: std::ptr::null_mut(),
             media_source: None,
@@ -229,12 +231,18 @@ impl Daemon {
     }
 
     pub fn flush(&mut self, now: i64, cut: i64) {
+        if self.maintenance.is_none() {
+            self.flush_batch(now, cut);
+        }
+    }
+
+    pub(super) fn flush_batch(&mut self, now: i64, cut: i64) -> bool {
         self.last_flush_try = now;
         self.rec.prepare_flush(cut, now);
         if self.rec.pending().is_empty() {
             self.last_flush = Some(now);
             self.after_flush(now);
-            return;
+            return true;
         }
         // 删除全部数据后没收到 DataReset 时，内存里的 app_id 可能已经失效或指向别的应用
         self.heal_app_ids(now);
@@ -247,20 +255,22 @@ impl Daemon {
                 self.rec.clear_pending();
                 self.last_flush = Some(now);
                 self.after_flush(now);
+                true
             }
             Err(e) => {
                 echo_core::log_error!("落盘失败，下次重试：{e}");
-                if self.rec.pending_len() > MAX_PENDING {
+                if self.maintenance.is_none() && self.rec.pending_len() > MAX_PENDING {
                     echo_core::log_error!("待落盘数据过多，丢弃");
                     self.rec.clear_pending();
                 }
+                false
             }
         }
     }
 
     /// 落盘成功后（退出途中不做）：增量评估成就。
     fn after_flush(&mut self, now: i64) {
-        if !self.quitting {
+        if !self.quitting && self.maintenance.is_none() {
             self.evaluate_achievements(now);
         }
     }
@@ -331,6 +341,9 @@ impl Daemon {
     pub fn tick(&mut self) {
         let now = now_unix();
 
+        if self.maintenance.is_some() && !self.finish_maintenance() {
+            return;
+        }
         if self.paused_until.is_some_and(|u| now >= u) {
             self.resume(now);
         }

@@ -19,6 +19,7 @@ mod foreground;
 mod idle;
 mod input;
 mod keys;
+mod maintenance;
 mod pipe;
 mod png;
 mod recorder;

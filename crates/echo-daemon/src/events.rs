@@ -304,6 +304,9 @@ impl Daemon {
 
     /// 菜单命令；返回 `true` 表示要退出。
     pub fn on_menu(&mut self, cmd: usize) -> bool {
+        if self.maintenance.is_some() && cmd != tray::CMD_OPEN {
+            return false;
+        }
         match cmd {
             tray::CMD_OPEN => open_echo(),
             tray::CMD_PAUSE_30 => self.pause(PauseFor::Minutes(30)),
@@ -326,7 +329,33 @@ impl Daemon {
     /// 处理一条请求；返回响应和「回完是否退出」。
     pub fn handle_request(&mut self, req: Request) -> (Response, bool) {
         let now = now_unix();
+        if self.maintenance.is_some()
+            && !matches!(
+                req,
+                Request::EndMaintenance | Request::Status | Request::GetLiveDelta
+            )
+        {
+            return (
+                Response::Error {
+                    message: "正在维护数据，请稍后重试".into(),
+                },
+                false,
+            );
+        }
         match req {
+            Request::BeginMaintenance => (self.begin_maintenance(), false),
+            Request::EndMaintenance => {
+                if self.finish_maintenance() {
+                    (Response::Ok, false)
+                } else {
+                    (
+                        Response::Error {
+                            message: "数据操作尚未结束".into(),
+                        },
+                        false,
+                    )
+                }
+            }
             Request::GetLiveDelta => (Response::LiveDelta(self.rec.live_delta(now)), false),
             Request::ReloadConfig => {
                 self.reload_config();
